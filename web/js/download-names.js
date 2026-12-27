@@ -21,6 +21,15 @@ export function cleanedFilename(name) {
     return ext ? `${cleanBase}_clean.${ext}` : `${cleanBase}_clean`;
 }
 
+// Use the detected format, never an arbitrary suffix from the source name.
+export function exportName(file, index, keepName) {
+    if (keepName) return cleanedFilename(file.name);
+    const extension = file.type === 'jpeg' ? 'jpg'
+        : file.type === 'ogg' && /\.opus$/i.test(file.name) ? 'opus'
+        : file.type;
+    return `file-${index + 1}.${extension}`;
+}
+
 export function uniqueFilename(name, usedNames) {
     const [base, ext] = splitFilename(sanitizeZipEntryName(name));
     let candidate = ext ? `${base}.${ext}` : base;

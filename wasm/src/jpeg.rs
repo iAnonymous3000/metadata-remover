@@ -35,6 +35,23 @@ fn read_u16_be(data: &[u8], offset: usize) -> u16 {
     ((data[offset] as u16) << 8) | (data[offset + 1] as u16)
 }
 
+// Rebuild a leading JFIF segment from meaningful density/aspect information
+// only. In particular, never keep thumbnail pixels from the source APP0.
+fn minimal_jfif(segment: &[u8]) -> Option<[u8; 14]> {
+    if segment.len() < 14 || !segment.starts_with(b"JFIF\0") {
+        return None;
+    }
+    let unit = segment[7];
+    let x = read_u16_be(segment, 8);
+    let y = read_u16_be(segment, 10);
+    if unit > 2 || x == 0 || y == 0 || (unit == 0 && x == y) {
+        return None;
+    }
+    let mut header = *b"JFIF\0\x01\x01\0\0\0\0\0\0\0";
+    header[7..12].copy_from_slice(&segment[7..12]);
+    Some(header)
+}
+
 fn parse_exif_value(data: &[u8]) -> String {
     // Try to interpret as ASCII string, otherwise show hex
     if let Ok(s) = std::str::from_utf8(data) {
@@ -200,15 +217,10 @@ fn parse_gps_ifd(tiff_data: &[u8], gps_ifd_offset: usize, big_endian: bool) -> O
     Some(format!("{latitude:.6}, {longitude:.6}"))
 }
 
-fn extract_orientation_from_exif(exif_data: &[u8]) -> Option<u16> {
-    if !exif_data.starts_with(b"Exif\0\0") || exif_data.len() < 14 {
-        return None;
-    }
-
-    let tiff_data = &exif_data[6..];
-    let big_endian = match (tiff_data[0], tiff_data[1]) {
-        (0x4D, 0x4D) => true,
-        (0x49, 0x49) => false,
+fn ifd_short(tiff_data: &[u8], wanted: u16) -> Option<u16> {
+    let big_endian = match tiff_data.get(..4)? {
+        b"MM\0*" => true,
+        b"II*\0" => false,
         _ => return None,
     };
 
@@ -224,45 +236,74 @@ fn extract_orientation_from_exif(exif_data: &[u8]) -> Option<u16> {
         let tag = read_tiff_u16(tiff_data, entry_offset, big_endian)?;
         let format = read_tiff_u16(tiff_data, entry_offset + 2, big_endian)?;
         let count = read_tiff_u32(tiff_data, entry_offset + 4, big_endian)?;
-        if tag == 0x0112 && format == 3 && count == 1 {
-            return read_tiff_u16(tiff_data, entry_offset + 8, big_endian)
-                .filter(|value| (1..=8).contains(value));
+        if tag == wanted && format == 3 && count == 1 {
+            return read_tiff_u16(tiff_data, entry_offset + 8, big_endian);
         }
     }
 
     None
 }
 
-fn is_minimal_orientation_exif(exif_data: &[u8]) -> bool {
-    if exif_data.len() != 32 {
-        return false;
+// PNG and WebP use a TIFF payload. Normalize the optional JPEG-style prefix
+// written by some encoders, and rebuild from the orientation value alone.
+pub(crate) fn orientation_only(data: &[u8]) -> Option<Vec<u8>> {
+    let tiff = data.strip_prefix(b"Exif\0\0").unwrap_or(data);
+    let orientation = ifd_short(tiff, 0x0112).filter(|n| (2..=8).contains(n))?;
+    Some(display_tiff(orientation, None))
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct JpegDisplay {
+    orientation: u16,
+    positioning: u16,
+}
+
+impl JpegDisplay {
+    fn parse(exif: &[u8]) -> Option<Self> {
+        let tiff = exif.strip_prefix(b"Exif\0\0")?;
+        let orientation = ifd_short(tiff, 0x0112)
+            .filter(|v| (1..=8).contains(v))
+            .unwrap_or(1);
+        // TIFF defaults to centered chroma. A co-sited value affects rendering
+        // even if orientation is normal.
+        let positioning = ifd_short(tiff, 0x0213)
+            .filter(|v| matches!(v, 1 | 2))
+            .unwrap_or(1);
+        (orientation != 1 || positioning != 1).then_some(Self {
+            orientation,
+            positioning,
+        })
     }
 
-    let Some(orientation) = extract_orientation_from_exif(exif_data) else {
-        return false;
-    };
-
-    exif_data == build_minimal_orientation_exif(orientation).as_slice()
+    fn exif(self) -> Vec<u8> {
+        let mut bytes = b"Exif\0\0".to_vec();
+        bytes.extend(display_tiff(self.orientation, Some(self.positioning)));
+        bytes
+    }
 }
 
-fn build_minimal_orientation_exif(orientation: u16) -> Vec<u8> {
-    let mut exif = Vec::with_capacity(32);
-    exif.extend_from_slice(b"Exif\0\0");
-    exif.extend_from_slice(b"MM");
-    exif.extend_from_slice(&42u16.to_be_bytes());
-    exif.extend_from_slice(&8u32.to_be_bytes());
-    exif.extend_from_slice(&1u16.to_be_bytes());
-    exif.extend_from_slice(&0x0112u16.to_be_bytes());
-    exif.extend_from_slice(&3u16.to_be_bytes());
-    exif.extend_from_slice(&1u32.to_be_bytes());
-    exif.extend_from_slice(&orientation.to_be_bytes());
-    exif.extend_from_slice(&0u16.to_be_bytes());
-    exif.extend_from_slice(&0u32.to_be_bytes());
-    exif
+fn is_minimal_display_exif(data: &[u8]) -> bool {
+    data.len() == 44 && JpegDisplay::parse(data).is_some_and(|d| d.exif() == data)
 }
 
-fn push_orientation_segment(result: &mut Vec<u8>, orientation: u16) {
-    let exif = build_minimal_orientation_exif(orientation);
+fn display_tiff(orientation: u16, positioning: Option<u16>) -> Vec<u8> {
+    let mut out = b"MM\0*\0\0\0\x08".to_vec();
+    let fields = if positioning.is_some() { 2u16 } else { 1 };
+    out.extend(fields.to_be_bytes());
+    for (tag, value) in [(0x0112u16, Some(orientation)), (0x0213u16, positioning)] {
+        let Some(value) = value else { continue };
+        out.extend(tag.to_be_bytes());
+        out.extend(3u16.to_be_bytes()); // SHORT
+        out.extend(1u32.to_be_bytes());
+        out.extend(value.to_be_bytes());
+        out.extend(0u16.to_be_bytes());
+    }
+    out.extend(0u32.to_be_bytes()); // No thumbnail directory.
+    out
+}
+
+fn push_display_segment(result: &mut Vec<u8>, display: JpegDisplay) {
+    let exif = display.exif();
     let length = (exif.len() + 2) as u16;
     result.extend_from_slice(&[MARKER_PREFIX, APP1]);
     result.extend_from_slice(&length.to_be_bytes());
@@ -324,7 +365,7 @@ pub fn extract_metadata(data: &[u8]) -> MetadataInfo {
         match marker {
             APP1 => {
                 if segment_data.starts_with(b"Exif\0\0") {
-                    if !is_minimal_orientation_exif(segment_data) {
+                    if !is_minimal_display_exif(segment_data) {
                         total_bytes += length + 2;
                         entries.push(MetadataEntry {
                             category: "EXIF".to_string(),
@@ -351,6 +392,9 @@ pub fn extract_metadata(data: &[u8]) -> MetadataInfo {
                     });
                 }
             }
+            APP0 if offset == 2
+                && minimal_jfif(segment_data).as_ref().map(|a| a.as_slice())
+                    == Some(segment_data) => {}
             APP0 => {
                 total_bytes += length + 2;
                 let name = if segment_data.starts_with(b"JFIF") {
@@ -367,7 +411,14 @@ pub fn extract_metadata(data: &[u8]) -> MetadataInfo {
                 });
             }
             APP2 => {
-                if !segment_data.starts_with(b"ICC_PROFILE") {
+                if segment_data.starts_with(b"ICC_PROFILE") {
+                    if !entries
+                        .iter()
+                        .any(|entry| entry.name == "ICC color profile")
+                    {
+                        entries.push(MetadataEntry::preserved_profile());
+                    }
+                } else {
                     total_bytes += length + 2;
                     entries.push(MetadataEntry {
                         category: "APP2".to_string(),
@@ -757,12 +808,20 @@ pub fn remove_metadata(data: &[u8]) -> Result<Vec<u8>, String> {
     result.push(MARKER_PREFIX);
     result.push(SOI);
 
-    let orientation = extract_orientation(data).filter(|value| *value != 1);
-    if let Some(orientation) = orientation {
-        push_orientation_segment(&mut result, orientation);
+    if data.get(2..4) == Some(&[MARKER_PREFIX, APP0]) && data.len() >= 6 {
+        let end = 4 + read_u16_be(data, 4) as usize;
+        if let Some(header) = data.get(6..end).and_then(minimal_jfif) {
+            result.extend_from_slice(&[MARKER_PREFIX, APP0, 0, 16]);
+            result.extend_from_slice(&header);
+        }
+    }
+    if let Some(display) = extract_display(data) {
+        push_display_segment(&mut result, display);
     }
 
     let mut offset = 2;
+    let mut icc = None;
+    let mut profile_parts = 0;
     let mut reached_eoi = false;
 
     while offset + 2 <= data.len() {
@@ -818,6 +877,14 @@ pub fn remove_metadata(data: &[u8]) -> Result<Vec<u8>, String> {
         // Keep non-metadata segments
         let segment_data = &data[offset + 4..offset + 2 + length];
         if !should_strip_marker(marker, segment_data) {
+            if marker == APP2 && segment_data.starts_with(b"ICC_PROFILE") {
+                profile_parts += 1;
+                // Only edit one complete APP2 payload. Leave split or
+                // ambiguous profiles in their original segment order.
+                if segment_data.starts_with(b"ICC_PROFILE\0\x01\x01") {
+                    icc = Some(result.len() + 4 + 14..result.len() + 2 + length);
+                }
+            }
             result.extend_from_slice(&data[offset..offset + 2 + length]);
         }
 
@@ -825,13 +892,16 @@ pub fn remove_metadata(data: &[u8]) -> Result<Vec<u8>, String> {
     }
 
     if reached_eoi {
+        if let Some(range) = icc.filter(|_| profile_parts == 1) {
+            crate::icc::rename(&mut result[range]);
+        }
         Ok(result)
     } else {
         Err("JPEG missing EOI marker".to_string())
     }
 }
 
-fn extract_orientation(data: &[u8]) -> Option<u16> {
+fn extract_display(data: &[u8]) -> Option<JpegDisplay> {
     let mut offset = 2;
 
     while offset + 4 < data.len() {
@@ -861,8 +931,8 @@ fn extract_orientation(data: &[u8]) -> Option<u16> {
 
         let segment_data = &data[offset + 4..offset + 2 + length];
         if marker == APP1 {
-            if let Some(orientation) = extract_orientation_from_exif(segment_data) {
-                return Some(orientation);
+            if let Some(display) = JpegDisplay::parse(segment_data) {
+                return Some(display);
             }
         }
 
@@ -1108,9 +1178,13 @@ mod tests {
     }
 
     #[test]
-    fn test_extract_metadata_does_not_count_preserved_color_segments() {
+    fn preserved_profile_is_disclosed_without_counting_it_as_removed() {
         let mut data = vec![MARKER_PREFIX, SOI];
-        let orientation = build_minimal_orientation_exif(6);
+        let orientation = JpegDisplay {
+            orientation: 6,
+            positioning: 1,
+        }
+        .exif();
         data.extend_from_slice(&[MARKER_PREFIX, APP1]);
         data.extend_from_slice(&((orientation.len() + 2) as u16).to_be_bytes());
         data.extend_from_slice(&orientation);
@@ -1122,7 +1196,8 @@ mod tests {
 
         let info = extract_metadata(&data);
 
-        assert!(info.metadata_found.is_empty());
+        assert_eq!(info.metadata_found.len(), 1);
+        assert_eq!(info.metadata_found[0].category, "Limited verification");
         assert_eq!(info.total_metadata_bytes, 0);
     }
 
@@ -1188,7 +1263,11 @@ mod tests {
     #[test]
     fn test_remove_metadata_preserves_orientation_and_color_segments() {
         let mut data = vec![MARKER_PREFIX, SOI];
-        let exif = build_minimal_orientation_exif(6);
+        let exif = JpegDisplay {
+            orientation: 6,
+            positioning: 1,
+        }
+        .exif();
         data.extend_from_slice(&[MARKER_PREFIX, APP1]);
         data.extend_from_slice(&((exif.len() + 2) as u16).to_be_bytes());
         data.extend_from_slice(&exif);
@@ -1208,9 +1287,10 @@ mod tests {
             .windows(b"ICC_PROFILE".len())
             .any(|w| w == b"ICC_PROFILE"));
         assert!(cleaned.windows(b"Adobe".len()).any(|w| w == b"Adobe"));
-        assert_eq!(extract_orientation(&cleaned), Some(6));
+        assert_eq!(extract_display(&cleaned).map(|d| d.orientation), Some(6));
         assert!(!cleaned.windows(b"Secret".len()).any(|w| w == b"Secret"));
-        assert!(info.metadata_found.is_empty());
+        assert_eq!(info.metadata_found.len(), 1);
+        assert_eq!(info.metadata_found[0].name, "ICC color profile");
     }
 
     #[test]
@@ -1243,5 +1323,77 @@ mod tests {
             .any(|w| w == [MARKER_PREFIX, 0xDB, 0, 4, 0xAA, 0xBB]));
         assert!(!cleaned.windows(b"Secret".len()).any(|w| w == b"Secret"));
         assert!(cleaned.ends_with(&[MARKER_PREFIX, EOI]));
+    }
+
+    #[test]
+    fn preserves_print_density_without_retaining_jfif_thumbnail_pixels() {
+        let source = b"\xff\xd8\xff\xe0\0\x13JFIF\0\x01\x02\x01\x01\x2c\x01\x2c\x01\x01ABC\xff\xd9";
+        let copy = remove_metadata(source).unwrap();
+        assert_eq!(
+            copy,
+            b"\xff\xd8\xff\xe0\0\x10JFIF\0\x01\x01\x01\x01\x2c\x01\x2c\0\0\xff\xd9"
+        );
+        assert!(extract_metadata(&copy).metadata_found.is_empty());
+        assert_eq!(remove_metadata(&copy).unwrap(), copy);
+    }
+
+    #[test]
+    fn preserves_chroma_siting_with_or_without_an_orientation_change() {
+        for orientation in [1, 6] {
+            let display = JpegDisplay {
+                orientation,
+                positioning: 2,
+            };
+            let mut photo = vec![MARKER_PREFIX, SOI];
+            push_display_segment(&mut photo, display);
+            photo.extend_from_slice(&[
+                MARKER_PREFIX,
+                COM,
+                0,
+                5,
+                b'A',
+                b'B',
+                b'C',
+                MARKER_PREFIX,
+                EOI,
+            ]);
+            let copy = remove_metadata(&photo).unwrap();
+            assert_eq!(extract_display(&copy), Some(display));
+            assert!(!copy.windows(3).any(|w| w == b"ABC"));
+            assert!(extract_metadata(&copy).metadata_found.is_empty());
+            assert_eq!(copy, remove_metadata(&copy).unwrap());
+        }
+    }
+
+    #[test]
+    fn renames_only_complete_single_part_icc_profiles() {
+        use crate::icc::tests::{expected, SAMPLE};
+        let segment = |seq: u8, count: u8, bytes: &[u8]| {
+            let mut out = vec![0xff, APP2];
+            out.extend(((bytes.len() + 16) as u16).to_be_bytes());
+            out.extend(b"ICC_PROFILE\0");
+            out.extend([seq, count]);
+            out.extend(bytes);
+            out
+        };
+        let jpeg =
+            |parts: Vec<Vec<u8>>| [vec![0xff, SOI], parts.concat(), vec![0xff, EOI]].concat();
+        let original = jpeg(vec![segment(1, 1, SAMPLE)]);
+        let cleaned = remove_metadata(&original).unwrap();
+        assert_eq!(cleaned, jpeg(vec![segment(1, 1, &expected())]));
+        assert_eq!(
+            extract_metadata(&cleaned).metadata_found[0].name,
+            "ICC color profile"
+        );
+        for original in [
+            jpeg(vec![
+                segment(1, 2, &SAMPLE[..200]),
+                segment(2, 2, &SAMPLE[200..]),
+            ]),
+            jpeg(vec![segment(1, 1, SAMPLE), segment(1, 1, SAMPLE)]),
+            jpeg(vec![segment(1, 2, SAMPLE)]),
+        ] {
+            assert_eq!(remove_metadata(&original).unwrap(), original);
+        }
     }
 }

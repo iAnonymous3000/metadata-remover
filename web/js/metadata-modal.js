@@ -1,5 +1,5 @@
 export const MODAL_LOADING_MESSAGE = 'Reading metadata. Results will appear when analysis completes.';
-export const MODAL_PROCESSING_MESSAGE = 'Cleaning and re-scanning this file. Verification will appear when processing completes.';
+export const MODAL_PROCESSING_MESSAGE = 'Cleaning and re-scanning this file. Results will appear when processing completes.';
 export const MODAL_ERROR_MESSAGE = 'Unable to process this file.';
 
 export function renderMetadataModalInto(file, modalBody, renderers) {
@@ -14,13 +14,13 @@ export function renderMetadataModalInto(file, modalBody, renderers) {
     } else if (file.cleanedData) {
         modalBody.innerHTML = renderers.renderCleaned(file);
     } else if ((file.metadata?.metadata_found ?? []).length === 0) {
-        modalBody.innerHTML = renderers.renderNoMetadata(file, 'No removable metadata found in this file.');
+        modalBody.innerHTML = renderers.renderNoMetadata(file, 'No supported fields detected. Other identifying information may remain.');
     } else {
         modalBody.innerHTML = renderers.renderMetadataDetails(
             file,
             file.metadata,
             'Detected metadata',
-            'Total metadata bytes'
+            'Estimated size of detected fields'
         );
     }
 }

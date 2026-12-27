@@ -16,6 +16,7 @@ export function friendlyFileError(fileType, error) {
 
     if (
         lower.includes('legacy binary office')
+        || lower.startsWith('could not clean an embedded ')
     ) {
         return message;
     }
@@ -32,6 +33,10 @@ export function friendlyFileError(fileType, error) {
         || lower.includes('not a valid')
     ) {
         return `This file appears to be corrupt or is not a valid ${typeLabel}.`;
+    }
+
+    if (fileType === 'tiff' && lower.includes('unsupported tiff field type')) {
+        return 'This TIFF uses a field type the cleaner cannot inspect. No copy was created.';
     }
 
     if (lower.includes('unsupported')) {

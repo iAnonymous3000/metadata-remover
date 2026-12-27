@@ -6,9 +6,9 @@
     <!-- GitHub Pages cannot serve custom security headers from _headers.
          This meta policy is the production CSP for Pages; header-only
          directives such as frame-ancestors and HSTS require another host. -->
-    <meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self' 'wasm-unsafe-eval' 'sha256-WQ/924/BeVrt6v5h7ZDJxV2CJljfKUYSpbyPyJ0w1Ic='; worker-src 'self'; connect-src 'self'; style-src 'self'; img-src 'self' blob:; manifest-src 'self'; object-src 'none'; frame-src 'none'; base-uri 'none'; form-action 'none'">
+    <meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self' 'wasm-unsafe-eval' 'sha256-eubQvOZPZ6g2epk1RDBVnrMU4ODBPhpx6xL9ahSAZzg='; worker-src 'self'; connect-src 'self'; style-src 'self'; img-src 'self' blob:; manifest-src 'self'; object-src 'none'; frame-src 'none'; base-uri 'none'; form-action 'none'">
     <meta name="referrer" content="no-referrer">
-    <meta name="description" content="Remove EXIF data, GPS location, PDF metadata, Office author names, EPUB metadata, and MP3 ID3 tags locally in your browser. No uploads; cleaned files are re-scanned before download.">
+    <meta name="description" content="Remove EXIF data, GPS location, PDF metadata, Office author names, EPUB metadata, and MP3 ID3 tags locally in your browser. Files stay local and are scanned again before download.">
     <meta name="keywords" content="remove EXIF data, remove GPS location from photo, strip PDF metadata, remove Word author name, remove EPUB metadata, remove MP3 ID3 tags, remove metadata without uploading">
     <meta name="application-name" content="Metadata Remover">
     <meta property="og:title" content="Metadata Remover - Remove EXIF, GPS &amp; Document Metadata">
@@ -24,7 +24,7 @@
     <link rel="canonical" href="https://ianonymous3000.github.io/metadata-remover/">
     <link rel="manifest" href="manifest.webmanifest">
     <link rel="icon" href="icon.svg" type="image/svg+xml">
-    <link rel="stylesheet" href="css/style.css">
+    <link rel="stylesheet" href="css/style.css?v=c6231603e8c0">
 </head>
 <body>
     <noscript>
@@ -79,7 +79,7 @@
                     </svg>
                     <div>
                         <h2>Re-scans after cleaning</h2>
-                        <p>Before download, the app checks the cleaned file and shows anything that survived.</p>
+                        <p>The same scanner checks the result again. It can miss identifying details in embedded files, notes and visible content.</p>
                     </div>
                 </div>
                 <div class="trust-point">
@@ -97,9 +97,16 @@
             <div id="file-list" class="file-list"></div>
 
             <div id="actions" class="actions hidden">
-                <button id="process-btn" class="btn btn-primary">Remove All Metadata</button>
-                <button id="download-all-btn" class="btn btn-secondary" disabled>Download All</button>
+                <p id="document-notice" hidden></p>
+                <label class="name-option zip-exclusion" hidden>
+                    <input id="exclude-workbooks" type="checkbox" autocomplete="off" aria-describedby="zip-exclusion-help">
+                    <span id="zip-exclusion-label">Leave flagged workbooks out of the ZIP</span>
+                    <span id="zip-exclusion-help">These copies have hidden sheets, charts that need review or incomplete checks. You can still download them individually.</span>
+                </label>
+                <button id="process-btn" class="btn btn-primary">Remove known metadata</button>
+                <button id="download-all-btn" class="btn btn-secondary" disabled>Download ZIP</button>
                 <button id="clear-btn" class="btn btn-secondary">Clear All</button>
+                <label class="name-option"><input id="keep-names" type="checkbox" autocomplete="off"> Keep original names in downloads (names may identify you)</label>
             </div>
 
             <section class="metadata-risks" aria-labelledby="metadata-risks-title">
@@ -154,11 +161,11 @@
                     </article>
                     <article class="faq-item">
                         <h3>Does this remove EXIF GPS location from photos?</h3>
-                        <p>Yes. For supported image formats, Metadata Remover strips EXIF and location metadata such as GPS coordinates, camera model, software tags, and capture timestamps while preserving display-critical data like JPEG orientation and color information.</p>
+                        <p>The tool removes recognized EXIF location fields in supported photos. Maps, embedded files, color profiles and visible content may still identify you. Check anything marked Review.</p>
                     </article>
                     <article class="faq-item">
                         <h3>Can I strip metadata from PDF, Office, EPUB, and MP3 files?</h3>
-                        <p>Yes. The app removes PDF info dictionaries, XMP metadata, annotation author/comment fields, Office document properties and review data, EPUB package metadata, and MP3 ID3 tags for supported files.</p>
+                        <p>The app removes recognized document properties, review fields, book metadata and audio tags. Presentation notes, OpenDocument changes and some embedded images can remain.</p>
                     </article>
                     <article class="faq-item">
                         <h3>Is my file uploaded anywhere?</h3>
@@ -166,7 +173,7 @@
                     </article>
                     <article class="faq-item">
                         <h3>Will cleaning change how my file looks?</h3>
-                        <p>Images keep display-critical data where needed so they do not rotate sideways or shift colors. Document review content, such as comments, deleted tracked text, and PDF annotation notes, may be removed because that content can reveal private review history.</p>
+                        <p>Check the copy before sharing. Comments, annotations and image appearance can change. Excel or LibreOffice can reveal hidden data in formulas or chart labels. The app asks for approval before cleaning flagged XLSX files, removing PDF attachments or accepting tracked Word edits. Your original stays unchanged.</p>
                     </article>
                 </div>
             </section>
@@ -180,7 +187,7 @@
                     <rect x="3" y="11" width="18" height="11" rx="2" ry="2"/>
                     <path d="M7 11V7a5 5 0 0 1 10 0v4"/>
                 </svg>
-                <span>Cleaning and verification run locally in this tab.</span>
+                <span>Cleaning and the second scan run locally in this tab.</span>
             </div>
             <a class="source-link" href="https://github.com/iAnonymous3000/metadata-remover" target="_blank" rel="noopener noreferrer">
                 <svg class="github-icon" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true">
@@ -190,6 +197,18 @@
             </a>
         </footer>
     </div>
+
+    <dialog id="removal-dialog" aria-labelledby="removal-title" aria-describedby="removal-help">
+        <div class="removal-heading">
+            <h2 id="removal-title">Remove this content?</h2>
+            <p id="removal-help">Each choice applies to every match in that file. Changes are permanent in the copies. Your originals stay unchanged.</p>
+        </div>
+        <div id="removal-list" role="region" aria-label="Selected changes by file" tabindex="0"></div>
+        <div class="removal-footer">
+            <button id="removal-cancel" class="btn btn-secondary" autofocus>Go back</button>
+            <button id="removal-confirm" class="btn btn-primary">Remove selected content</button>
+        </div>
+    </dialog>
 
     <div id="modal" class="modal hidden" role="dialog" aria-modal="true" aria-labelledby="modal-title">
         <div class="modal-content">
@@ -243,7 +262,7 @@
           "name": "Does this remove EXIF GPS location from photos?",
           "acceptedAnswer": {
             "@type": "Answer",
-            "text": "Yes. For supported image formats, Metadata Remover strips EXIF and location metadata such as GPS coordinates, camera model, software tags, and capture timestamps while preserving display-critical data like JPEG orientation and color information."
+            "text": "The tool removes recognized EXIF location fields in supported photos. Maps, embedded files, color profiles and visible content may still identify you. Check anything marked Review."
           }
         },
         {
@@ -251,7 +270,7 @@
           "name": "Can I strip metadata from PDF, Office, EPUB, and MP3 files?",
           "acceptedAnswer": {
             "@type": "Answer",
-            "text": "Yes. The app removes PDF info dictionaries, XMP metadata, annotation author and comment fields, Office document properties and review data, EPUB package metadata, and MP3 ID3 tags for supported files."
+            "text": "The app removes recognized document properties, review fields, book metadata and audio tags. Presentation notes, OpenDocument changes and some embedded images can remain."
           }
         },
         {
@@ -267,7 +286,7 @@
           "name": "Will cleaning change how my file looks?",
           "acceptedAnswer": {
             "@type": "Answer",
-            "text": "Images keep display-critical data where needed so they do not rotate sideways or shift colors. Document review content, such as comments, deleted tracked text, and PDF annotation notes, may be removed because that content can reveal private review history."
+            "text": "Check the copy before sharing. Comments, annotations and image appearance can change. Excel or LibreOffice can reveal hidden data in formulas or chart labels. The app asks for approval before cleaning flagged XLSX files, removing PDF attachments or accepting tracked Word edits. Your original stays unchanged."
           }
         }
       ]

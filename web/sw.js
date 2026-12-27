@@ -1,4 +1,5 @@
-const CACHE_NAME = 'metadata-remover-v29';
+const CACHE_PREFIX = `metadata-remover:${self.registration.scope}:v`;
+const CACHE_NAME = `${CACHE_PREFIX}46`;
 const ASSETS = [
     '.',
     'index.html',
@@ -6,8 +7,9 @@ const ASSETS = [
     'icon.svg',
     'icon-192.png',
     'icon-512.png',
-    'css/style.css',
+    'css/style.css?v=c6231603e8c0',
     'js/app.js',
+    'js/content-options.js',
     'js/download-names.js',
     'js/file-lifecycle.js',
     'js/memory-budget.js',
@@ -24,24 +26,39 @@ const ASSETS = [
 ];
 
 self.addEventListener('install', (event) => {
+    // Pages can still have the previous app in the browser's HTTP cache.
+    // Refresh every asset together before replacing the offline worker.
+    const requests = ASSETS.map(path =>
+        new Request(new URL(path, self.registration.scope), { cache: 'reload' })
+    );
     event.waitUntil(
         caches.open(CACHE_NAME)
-            .then((cache) => cache.addAll(ASSETS.map((path) => new URL(path, self.registration.scope).toString())))
+            .then((cache) => cache.addAll(requests))
             .then(() => self.skipWaiting())
     );
 });
 
+async function removeOldAppCaches() {
+    // CacheStorage is shared by every project hosted on this origin.
+    const index = new URL('index.html', self.registration.scope).href;
+    for (const key of await caches.keys()) {
+        if (key === CACHE_NAME) continue;
+        const ourVersion = key.startsWith(CACHE_PREFIX) && /^\d+$/.test(key.slice(CACHE_PREFIX.length));
+        const legacy = /^metadata-remover-v(?:[1-9]|1\d|2\d)$/.test(key);
+        if (ourVersion || (legacy && await (await caches.open(key)).match(index))) {
+            await caches.delete(key);
+        }
+    }
+}
+
 self.addEventListener('activate', (event) => {
-    event.waitUntil(
-        caches.keys()
-            .then((keys) => Promise.all(keys.filter((key) => key !== CACHE_NAME).map((key) => caches.delete(key))))
-            .then(() => self.clients.claim())
-    );
+    event.waitUntil(removeOldAppCaches().then(() => self.clients.claim()));
 });
 
 self.addEventListener('fetch', (event) => {
     const requestUrl = new URL(event.request.url);
-    if (event.request.method !== 'GET' || requestUrl.origin !== location.origin) {
+    if (event.request.method !== 'GET' || requestUrl.origin !== location.origin
+        || !requestUrl.href.startsWith(self.registration.scope)) {
         return;
     }
 
@@ -84,10 +101,9 @@ function isStrictNonOkAsset(url) {
     return /\.(?:css|js|wasm|webmanifest|svg|png)$/i.test(url.pathname);
 }
 
-function cachedFallback(request, fallbackUrl) {
-    return caches.match(request).then((cached) => {
-        if (cached) return cached;
-        if (!fallbackUrl) return Response.error();
-        return caches.match(fallbackUrl).then((fallback) => fallback || Response.error());
-    });
+async function cachedFallback(request, fallbackUrl) {
+    const cache = await caches.open(CACHE_NAME);
+    const cached = await cache.match(request);
+    if (cached) return cached;
+    return (fallbackUrl && await cache.match(fallbackUrl)) || Response.error();
 }

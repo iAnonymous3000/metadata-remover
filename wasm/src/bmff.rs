@@ -121,6 +121,14 @@ fn collect_video_metadata_range(
                 value: format!("{} bytes", info.size),
             });
         } else {
+            if let Some(name) = handler_name_range(data, &info) {
+                *total_bytes += name.len();
+                entries.push(MetadataEntry {
+                    category: "Video metadata".into(),
+                    name: "Media handler name".into(),
+                    value: format!("{} bytes", name.len()),
+                });
+            }
             if let Some((timestamp_start, timestamp_end)) = video_timestamp_field_range(data, &info)
             {
                 if data[timestamp_start..timestamp_end]
@@ -180,6 +188,9 @@ fn clean_video_range(
         {
             replace_with_free(out, &info)?;
         } else {
+            if let Some(name) = handler_name_range(source, &info) {
+                out[name].fill(0);
+            }
             zero_video_timestamp_fields(source, out, &info);
             if is_container_box(info.kind) {
                 let (child_start, child_end) = child_bounds(&info)?;
@@ -189,6 +200,22 @@ fn clean_video_range(
         offset += info.size;
     }
     Ok(())
+}
+
+/// Both QuickTime and ISO BMFF begin a version-zero handler with 24 fixed
+/// bytes. An empty Pascal string and an empty C string both start with zero.
+/// Keep the handler code, flags and box length intact.
+fn handler_name_range(data: &[u8], info: &BoxInfo) -> Option<std::ops::Range<usize>> {
+    if info.kind != *b"hdlr" {
+        return None;
+    }
+    let payload = info.start.checked_add(info.header_size)?;
+    let start = payload.checked_add(24)?;
+    let end = info.start.checked_add(info.size)?;
+    if *data.get(payload)? != 0 || !data.get(start..end)?.iter().any(|b| *b != 0) {
+        return None;
+    }
+    Some(start..end)
 }
 
 fn zero_video_timestamp_fields(source: &[u8], out: &mut [u8], info: &BoxInfo) {
@@ -219,10 +246,73 @@ fn is_video_timestamp_box(kind: [u8; 4]) -> bool {
     matches!(&kind, b"mvhd" | b"tkhd" | b"mdhd")
 }
 
+// Use the property path, never a byte search through encoded images.
+fn image_profiles(data: &[u8], meta: &BoxInfo) -> Result<Vec<std::ops::Range<usize>>, String> {
+    let mut profiles = Vec::new();
+    let Some(iprp) = find_child_box(data, meta, *b"iprp")? else {
+        return Ok(profiles);
+    };
+    let Some(ipco) = find_child_box(data, &iprp, *b"ipco")? else {
+        return Ok(profiles);
+    };
+    let (start, end) = child_bounds(&ipco)?;
+    scan_boxes(data, start, end, 0, &mut |info| {
+        if info.kind == *b"colr" && info.size >= info.header_size + 4 {
+            let offset = info.start + info.header_size;
+            if matches!(&data[offset..offset + 4], b"prof" | b"rICC") {
+                profiles.push(offset + 4..info.start + info.size);
+            }
+        }
+        Ok(())
+    })?;
+    Ok(profiles)
+}
+
+fn rename_profiles(source: &[u8], out: &mut [u8], meta: &BoxInfo) {
+    let Ok(profiles) = image_profiles(source, meta) else {
+        return;
+    };
+    let (Some(first), Some(last)) = (profiles.first(), profiles.last()) else {
+        return;
+    };
+    // Only update properties completely separate from the file's item data.
+    let (Ok(idat), Ok(extents)) = (
+        find_child_box(source, meta, *b"idat"),
+        iloc_extents(source, meta),
+    ) else {
+        return;
+    };
+    for extent in extents {
+        let Some((start, end)) = heif_extent_range(
+            &idat,
+            extent.construction_method,
+            extent.base_offset,
+            extent.extent_offset,
+            extent.extent_length,
+        ) else {
+            return;
+        };
+        if start == end || end > source.len() || (start < last.end && first.start < end) {
+            return;
+        }
+    }
+    for region in profiles {
+        crate::icc::rename(&mut out[region]);
+    }
+}
+
 fn collect_heif_metadata(data: &[u8], entries: &mut Vec<MetadataEntry>, total_bytes: &mut usize) {
     let Some(meta) = find_top_level_box(data, *b"meta") else {
         return;
     };
+    match image_profiles(data, &meta) {
+        Ok(profiles) if !profiles.is_empty() => entries.push(MetadataEntry::preserved_profile()),
+        Err(_) => entries.push(MetadataEntry::limited(
+            "Image properties",
+            "Color profiles could not be inspected.",
+        )),
+        Ok(_) => {}
+    }
     let Ok(items) = heif_items(data, &meta) else {
         return;
     };
@@ -297,6 +387,7 @@ fn clean_heif(source: &[u8], out: &mut [u8]) -> Result<(), String> {
         clean_top_level_metadata_boxes(source, out)?;
         return Ok(());
     };
+    rename_profiles(source, out, &meta);
     let items = heif_items(source, &meta)?;
     let metadata_ids: BTreeSet<u32> = items
         .iter()
@@ -1281,5 +1372,76 @@ mod tests {
             Err("Invalid ISO-BMFF box size".to_string())
         );
         assert!(remove_metadata(&data, "mp4").is_err());
+    }
+
+    #[test]
+    fn clears_handler_display_name_without_moving_media_or_changing_codec() {
+        for (brand, kind, name) in [
+            (b"isom", "mp4", b"Camera\0"),
+            (b"qt  ", "mov", b"\x06Camera"),
+        ] {
+            let mut handler = vec![0; 24];
+            handler[8..12].copy_from_slice(b"vide");
+            handler.extend(name);
+            let track = box_bytes(b"trak", &box_bytes(b"mdia", &box_bytes(b"hdlr", &handler)));
+            let file = [
+                ftyp(brand),
+                box_bytes(b"moov", &track),
+                box_bytes(b"mdat", b"Media"),
+            ]
+            .concat();
+            let info = extract_metadata(&file, kind);
+            assert_eq!(info.metadata_found[0].name, "Media handler name");
+            let mut expected = file.clone();
+            let start = file.windows(name.len()).position(|s| s == name).unwrap();
+            expected[start..start + name.len()].fill(0);
+            let copy = remove_metadata(&file, kind).unwrap();
+            assert_eq!(copy, expected);
+            assert!(extract_metadata(&copy, kind).metadata_found.is_empty());
+        }
+    }
+
+    #[test]
+    fn distinguishes_icc_profiles_from_numeric_color_properties() {
+        for kind in [b"rICC", b"prof", b"nclx"] {
+            let property = box_bytes(b"colr", kind);
+            let properties = box_bytes(b"iprp", &box_bytes(b"ipco", &property));
+            let data = [
+                ftyp(b"avif"),
+                box_bytes(b"meta", &[vec![0; 4], properties].concat()),
+            ]
+            .concat();
+            let fields = extract_metadata(&data, "avif").metadata_found;
+            assert_eq!(
+                fields.iter().any(|e| e.name == "ICC color profile"),
+                kind != b"nclx"
+            );
+        }
+    }
+
+    #[test]
+    fn edits_only_rgb_profile_names_in_image_properties() {
+        use crate::icc::tests::{expected, SAMPLE};
+        for kind in [b"prof", b"rICC", b"nclx"] {
+            let file = |profile: &[u8]| {
+                let property = box_bytes(b"colr", &[kind.as_slice(), profile].concat());
+                let props = box_bytes(b"iprp", &box_bytes(b"ipco", &property));
+                [
+                    ftyp(b"avif"),
+                    box_bytes(b"meta", &[vec![0; 4], props].concat()),
+                    box_bytes(b"mdat", SAMPLE),
+                ]
+                .concat()
+            };
+            let result = remove_metadata(&file(SAMPLE), "avif").unwrap();
+            assert_eq!(
+                result,
+                if kind == b"nclx" {
+                    file(SAMPLE)
+                } else {
+                    file(&expected())
+                }
+            );
+        }
     }
 }

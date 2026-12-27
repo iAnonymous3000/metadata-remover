@@ -43,7 +43,7 @@ test('Pages CSP hash matches the inline structured data script', async () => {
 test('service worker keeps runtime cache updates alive for fetch events', async () => {
     const sw = await readFile(new URL('../web/sw.js', import.meta.url), 'utf8');
 
-    assert.match(sw, /metadata-remover-v29/);
+    assert.match(sw, /'js\/content-options\.js'/);
     assert.match(sw, /'js\/download-names\.js'/);
     assert.match(sw, /'js\/file-lifecycle\.js'/);
     assert.match(sw, /'js\/memory-budget\.js'/);
@@ -58,6 +58,83 @@ test('service worker keeps runtime cache updates alive for fetch events', async 
     assert.match(sw, /fallbackOnNonOk: !isStrictNonOkAsset\(requestUrl\)/);
     assert.match(sw, /event\?\.waitUntil\(cacheUpdate\)/);
     assert.match(sw, /\.catch\(\(\) => undefined\)/);
+});
+
+test('the page and offline cache use the same content-specific stylesheet URL', async () => {
+    // Firefox can reuse a previous document's stylesheet even after the
+    // service worker has fetched the updated styles for the approval controls.
+    const [html, sw, css] = await Promise.all([
+        readFile(new URL('../web/index.html', import.meta.url), 'utf8'),
+        readFile(new URL('../web/sw.js', import.meta.url), 'utf8'),
+        readFile(new URL('../web/css/style.css', import.meta.url))
+    ]);
+    const hash = createHash('sha256').update(css).digest('hex').slice(0, 12);
+    const path = `css/style.css?v=${hash}`;
+    assert.ok(html.includes(`rel="stylesheet" href="${path}"`), `Expected ${path} in index.html`);
+    assert.ok(serviceWorkerAssets(sw).includes(path), `Expected ${path} in sw.js`);
+});
+
+test('installation refreshes all Pages assets before activating an offline update', async () => {
+    const sw = await readFile(new URL('../web/sw.js', import.meta.url), 'utf8');
+    const scope = 'https://example.test/metadata-remover/';
+    const expected = serviceWorkerAssets(sw).map(path => new URL(path, scope).href);
+    let install;
+    let skipRequests = 0;
+    let allowFetch = false;
+    const cache = {
+        async addAll(requests) {
+            assert.deepEqual(Array.from(requests, r => r.url), expected);
+            for (const request of requests) {
+                assert.ok(request instanceof Request);
+                assert.equal(request.cache, 'reload', request.url);
+            }
+            if (!allowFetch) throw new Error('Incomplete download');
+        }
+    };
+    runInNewContext(sw, {
+        self: {
+            registration: { scope },
+            addEventListener(type, listener) {
+                if (type === 'install') install = listener;
+            },
+            skipWaiting() { skipRequests++; }
+        },
+        caches: { open: async () => cache },
+        Request,
+        URL
+    });
+    const update = () => {
+        let pending;
+        install({ waitUntil(promise) { pending = promise; } });
+        assert.ok(pending);
+        return pending;
+    };
+    await assert.rejects(update(), /Incomplete download/);
+    assert.equal(skipRequests, 0);
+    allowFetch = true;
+    await update();
+    assert.equal(skipRequests, 1);
+});
+
+test('activation removes only our obsolete caches on a shared Pages origin', async () => {
+    const sw = await readFile(new URL('../web/sw.js', import.meta.url), 'utf8');
+    const scope = 'https://example.test/metadata-remover/';
+    const { current, remove } = runInNewContext(sw + '\n({current: CACHE_NAME, remove: removeOldAppCaches})', {
+        self: { registration: { scope }, addEventListener() {} },
+        caches: {
+            async keys() { return [...keys]; },
+            async open(key) {
+                return { match: async (url) => key === 'metadata-remover-v29' && url === scope + 'index.html' };
+            },
+            async delete(key) { return keys.delete(key); }
+        },
+        URL
+    });
+    const keep = [current, 'other-v1', 'metadata-remover-vacation', 'metadata-remover-v8',
+        'metadata-remover:https://example.test/other/:v1'];
+    const keys = new Set([...keep, 'metadata-remover-v29', `metadata-remover:${scope}:v1`]);
+    await remove();
+    assert.deepEqual([...keys], keep);
 });
 
 test('service worker falls back to cache for non-OK navigation responses', async () => {
@@ -184,14 +261,14 @@ function mockServiceWorkerCaches(entries) {
         puts,
         async open() {
             return {
+                async match(request) {
+                    return entries.get(cacheKey(request));
+                },
                 async put(request, response) {
                     puts.push({ request, response });
                     entries.set(cacheKey(request), response.clone());
                 }
             };
-        },
-        async match(request) {
-            return entries.get(cacheKey(request));
         },
         async keys() {
             return [];

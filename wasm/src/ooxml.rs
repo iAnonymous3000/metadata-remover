@@ -1,6 +1,16 @@
+mod calc;
+mod edits;
+mod formulas;
+mod labels;
+pub(super) use calc::opening_advice;
+pub(super) use edits::content_options;
+pub(super) use formulas::cache::{CalcLayout, CalcOnOpen};
+pub(super) use formulas::needs_sheet_approval;
+
 use crate::util::{decode_xml_entities, local_name, truncate_for_display};
 use crate::{MetadataEntry, MetadataInfo};
 use flate2::{read::DeflateDecoder, write::DeflateEncoder, Compression};
+use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::{Read, Write};
 
@@ -16,10 +26,13 @@ const MAX_XML_BYTES: usize = 8 * 1024 * 1024;
 const MAX_EMBEDDED_IMAGE_BYTES: usize = 32 * 1024 * 1024;
 const MAX_TOTAL_UNCOMPRESSED_BYTES: u64 = 512 * 1024 * 1024;
 const MAX_COMPRESSION_RATIO: u64 = 100;
-const EPUB_IDENTIFIER_REPLACEMENT: &str = "urn:uuid:00000000-0000-0000-0000-000000000000";
+// Normalize identifier fields before hashing. Never publish this value.
+const EPUB_ID_MARKER: &str = "urn:uuid:00000000-0000-0000-0000-000000000000";
 const EPUB_MODIFIED_REPLACEMENT: &str = "1970-01-01T00:00:00Z";
 const EPUB_PACKAGE_MEDIA_TYPE: &str = "application/oebps-package+xml";
 const EPUB_MIMETYPE: &str = "application/epub+zip";
+pub(super) const ODF_AUTHORS: &str = "Tracked change authors";
+pub(super) const TRACKED_EDITS: &str = "Tracked text edits";
 const LIMITED_VERIFICATION_CATEGORY: &str = "Limited verification";
 const EPUB_REMOVABLE_DC_ELEMENTS: &[&str] = &[
     "creator",
@@ -97,6 +110,45 @@ impl<'a> ZipArchive<'a> {
         &self.data[entry.data_start..entry.data_end]
     }
 
+    // A package can store a photo under a generic name such as image1.bin.
+    // Check a bounded prefix even outside conventional media directories.
+    // Full validation and cleaning still use the detected format of the entry.
+    fn image_candidate(&self, entry: &ZipEntry) -> bool {
+        if entry.name.ends_with('/') {
+            return false;
+        }
+        let name = entry.name.to_ascii_lowercase();
+        if is_embedded_image_candidate(&name)
+            || ["word/media/", "ppt/media/", "xl/media/", "pictures/"]
+                .iter()
+                .any(|prefix| name.starts_with(prefix))
+        {
+            return true;
+        }
+        if name.ends_with(".xml") || name.ends_with(".rels") {
+            return false;
+        }
+        let bytes = self.compressed_data(entry);
+        let mut head = [0; 128];
+        let size = (entry.uncompressed_size as usize).min(head.len());
+        let prefix = &mut head[..size];
+        match entry.compression {
+            0 => {
+                let Some(data) = bytes.get(..size) else {
+                    return false;
+                };
+                prefix.copy_from_slice(data);
+            }
+            8 => {
+                if DeflateDecoder::new(bytes).read_exact(prefix).is_err() {
+                    return false;
+                }
+            }
+            _ => return false,
+        }
+        crate::is_supported_raster(&crate::detect_file_type(prefix))
+    }
+
     fn read_entry(&self, name: &str, max_size: usize) -> Result<Option<Vec<u8>>, String> {
         let Some(entry) = self.entry(name) else {
             return Ok(None);
@@ -145,7 +197,7 @@ impl<'a> ZipArchive<'a> {
             .map_err(|_| format!("{} is not UTF-8 XML", name))
     }
 
-    fn validate_entry(&self, entry: &ZipEntry) -> Result<(), String> {
+    fn visit_entry(&self, entry: &ZipEntry, mut visit: impl FnMut(&[u8])) -> Result<(), String> {
         let compressed = self.compressed_data(entry);
         match entry.compression {
             0 => {
@@ -155,6 +207,7 @@ impl<'a> ZipArchive<'a> {
                 if crc32fast::hash(compressed) != entry.crc32 {
                     return Err(format!("ZIP CRC mismatch in {}", entry.name));
                 }
+                visit(compressed);
             }
             8 => {
                 let mut decoder = DeflateDecoder::new(compressed);
@@ -176,6 +229,7 @@ impl<'a> ZipArchive<'a> {
                         return Err(format!("ZIP size mismatch in {}", entry.name));
                     }
                     hasher.update(&buffer[..read]);
+                    visit(&buffer[..read]);
                 }
 
                 if total != entry.uncompressed_size as usize {
@@ -245,27 +299,74 @@ pub fn extract_metadata(data: &[u8]) -> MetadataInfo {
 
 pub fn validate(data: &[u8]) -> Result<(), String> {
     let archive = parse_archive(data)?;
-    detect_kind(&archive)
-        .map(|_| ())
-        .ok_or_else(|| "Not a supported ZIP document file".to_string())?;
-    validate_archive_entries(&archive)
+    let kind = detect_kind(&archive).ok_or("Not a supported ZIP document file")?;
+    validate_archive_entries(&archive)?;
+    if kind == OoxmlKind::Docx {
+        // Do not offer a consent checkbox for a change we cannot perform.
+        for name in docx_editable_part_names(&archive) {
+            if archive
+                .read_xml(&name)?
+                .is_some_and(|xml| word_revisions(&xml).complex)
+            {
+                return Err(RESOLVE_WORD_REVISIONS.into());
+            }
+        }
+    }
+    Ok(())
 }
 
-pub fn remove_metadata(data: &[u8]) -> Result<Vec<u8>, String> {
+pub fn remove_metadata(data: &[u8], approved_change: &str) -> Result<Vec<u8>, String> {
+    remove_with_options(data, approved_change, &[])
+}
+
+pub(super) fn remove_with_options(
+    data: &[u8],
+    approved_change: &str,
+    selections: &[crate::content::Selection],
+) -> Result<Vec<u8>, String> {
     let archive = parse_archive(data)?;
     let kind =
         detect_kind(&archive).ok_or_else(|| "Not a supported ZIP document file".to_string())?;
     validate_archive_entries(&archive)?;
 
+    // Removing app details can change calculation or chart labels on open.
+    // Check the actual input even when a caller skipped analyze_file.
+    // Acknowledging the risk never authorizes deleting or editing sheets.
+    if kind == OoxmlKind::Xlsx && approved_change != crate::ACKNOWLEDGE_HIDDEN_SHEET_RISK {
+        let mut review = Vec::new();
+        formulas::review(&archive, &mut review);
+        if needs_sheet_approval(&review) {
+            return Err(
+                "Cleaning this workbook requires approval. Recalculation or chart labels can reveal hidden data."
+                    .into(),
+            );
+        }
+    }
+
     let mut removed = BTreeSet::new();
     let mut changed = BTreeMap::new();
+    if !selections.is_empty() {
+        edits::apply(&archive, kind, selections, &mut removed, &mut changed)?;
+    }
+
+    // Preserve the reader's address convention on the *edited* workbook.
+    // Sheet removal is confined to formula-free files and changes the part graph.
+    if kind == OoxmlKind::Xlsx
+        && !selections
+            .iter()
+            .any(|s| s.action == crate::content::Action::RemoveHiddenSheets)
+    {
+        if let Some(book) = calc::preserve_string_references(&archive, &changed) {
+            changed.insert(formulas::BOOK.to_owned(), book);
+        }
+    }
 
     if kind.is_odf() {
         if archive.has_entry("meta.xml") {
             removed.insert("meta.xml".to_string());
         }
 
-        if let Some(xml) = archive.read_xml("META-INF/manifest.xml")? {
+        if let Some(xml) = edits::current_xml(&archive, &changed, "META-INF/manifest.xml")? {
             let cleaned = clean_odf_manifest(&xml);
             if cleaned != xml {
                 changed.insert("META-INF/manifest.xml".to_string(), cleaned.into_bytes());
@@ -273,29 +374,37 @@ pub fn remove_metadata(data: &[u8]) -> Result<Vec<u8>, String> {
         }
 
         for name in ["content.xml", "settings.xml"] {
-            let Some(xml) = archive.read_xml(name)? else {
+            let Some(xml) = edits::current_xml(&archive, &changed, name)? else {
                 continue;
             };
-            let cleaned = clean_odf_content(&xml);
+            let mut cleaned = clean_odf_content(&xml);
+            if name == "content.xml" && approved_change == crate::REPLACE_ODF_REVIEWERS {
+                if let Some(numbered) = labels::odf_reviewers(&cleaned) {
+                    cleaned = numbered;
+                } else if !selections.is_empty() {
+                    return Err(crate::content::MISMATCH.into());
+                }
+            }
             if cleaned != xml {
                 changed.insert(name.to_string(), cleaned.into_bytes());
             }
         }
     } else if kind == OoxmlKind::Epub {
+        if archive.has_entry("META-INF/encryption.xml")
+            || archive.has_entry("META-INF/signatures.xml")
+        {
+            return Err("Cannot replace the ID of a signed EPUB or one containing protected resources. Export an unprotected copy first.".into());
+        }
+        let container = archive
+            .read_xml("META-INF/container.xml")?
+            .ok_or("Missing EPUB container")?;
+        if count_start_tags(&container, &["rootfile"]) != 1 {
+            return Err("Export a single edition of this EPUB before cleaning it.".into());
+        }
         for entry in &archive.entries {
             if is_epub_removed_part(&entry.name) {
                 removed.insert(entry.name.clone());
             }
-        }
-
-        let package_path = epub_package_path(&archive)
-            .ok_or_else(|| "EPUB missing package document".to_string())?;
-        let Some(xml) = archive.read_xml(&package_path)? else {
-            return Err("EPUB missing package document".to_string());
-        };
-        let cleaned = clean_epub_package(&xml);
-        if cleaned != xml {
-            changed.insert(package_path, cleaned.into_bytes());
         }
     } else {
         for entry in &archive.entries {
@@ -305,7 +414,7 @@ pub fn remove_metadata(data: &[u8]) -> Result<Vec<u8>, String> {
             }
         }
 
-        if let Some(xml) = archive.read_xml("[Content_Types].xml")? {
+        if let Some(xml) = edits::current_xml(&archive, &changed, "[Content_Types].xml")? {
             let cleaned = clean_content_types(&xml, kind);
             if cleaned != xml {
                 changed.insert("[Content_Types].xml".to_string(), cleaned.into_bytes());
@@ -313,7 +422,7 @@ pub fn remove_metadata(data: &[u8]) -> Result<Vec<u8>, String> {
         }
 
         for name in relationship_part_names(&archive) {
-            let Some(xml) = archive.read_xml(&name)? else {
+            let Some(xml) = edits::current_xml(&archive, &changed, &name)? else {
                 continue;
             };
             let cleaned = clean_relationships(&xml, kind, &name);
@@ -324,9 +433,18 @@ pub fn remove_metadata(data: &[u8]) -> Result<Vec<u8>, String> {
 
         if kind == OoxmlKind::Docx {
             for name in docx_editable_part_names(&archive) {
-                let Some(xml) = archive.read_xml(&name)? else {
+                let Some(xml) = edits::current_xml(&archive, &changed, &name)? else {
                     continue;
                 };
+                let edits = word_revisions(&xml);
+                if edits.complex {
+                    return Err(RESOLVE_WORD_REVISIONS.into());
+                }
+                if approved_change != crate::ACCEPT_REVISIONS
+                    && (edits.insertions > 0 || edits.deletions > 0)
+                {
+                    return Err("Accepting tracked Word edits requires approval.".into());
+                }
                 let cleaned = clean_word_content(&xml);
                 if cleaned != xml {
                     changed.insert(name, cleaned.into_bytes());
@@ -335,34 +453,37 @@ pub fn remove_metadata(data: &[u8]) -> Result<Vec<u8>, String> {
         }
     }
 
-    clean_embedded_images(&archive, &removed, &mut changed);
+    clean_embedded_images(&archive, &removed, &mut changed)?;
+    if kind == OoxmlKind::Epub {
+        rewrite_epub_identifiers(&archive, &removed, &mut changed)?;
+    }
     build_zip(&archive, &removed, &changed)
 }
 
-// Recursively clean packaged images with the matching format parser. Images
-// that cannot be read or cleaned are left in place; extraction flags them so
-// the post-clean re-scan keeps the result in review instead of claiming clean.
+// Unknown or unreadable image candidates stay flagged for review. Once a
+// supported image is recognized, its cleaning errors apply to the package.
 fn clean_embedded_images(
     archive: &ZipArchive<'_>,
     removed: &BTreeSet<String>,
     changed: &mut BTreeMap<String, Vec<u8>>,
-) {
+) -> Result<(), String> {
     for entry in &archive.entries {
-        if !is_embedded_image_candidate(&entry.name) || removed.contains(&entry.name) {
+        if removed.contains(&entry.name) || !archive.image_candidate(entry) {
             continue;
         }
         let Ok(Some(data)) = archive.read_entry(&entry.name, MAX_EMBEDDED_IMAGE_BYTES) else {
             continue;
         };
-        if !is_cleanable_embedded_image_type(&crate::detect_file_type(&data)) {
+        let detected = crate::detect_file_type(&data);
+        if !is_cleanable_embedded_image_type(&detected) {
             continue;
         }
-        if let Ok(cleaned) = crate::remove_metadata_bytes(&data) {
-            if cleaned != data {
-                changed.insert(entry.name.clone(), cleaned);
-            }
+        let cleaned = crate::clean_embedded_image(&data, &detected)?;
+        if cleaned != data {
+            changed.insert(entry.name.clone(), cleaned);
         }
     }
+    Ok(())
 }
 
 fn parse_archive(data: &[u8]) -> Result<ZipArchive<'_>, String> {
@@ -524,7 +645,7 @@ fn parse_archive(data: &[u8]) -> Result<ZipArchive<'_>, String> {
 
 fn validate_archive_entries(archive: &ZipArchive<'_>) -> Result<(), String> {
     for entry in &archive.entries {
-        archive.validate_entry(entry)?;
+        archive.visit_entry(entry, |_| {})?;
     }
     Ok(())
 }
@@ -697,6 +818,70 @@ fn collect_document_properties(
     }
 }
 
+// Accept only text additions and deletions. A paragraph mark or table row
+// uses the same ins/del names as ordinary text, but lives in properties.
+// Simply unwrapping or removing it would change the document incorrectly.
+const RESOLVE_WORD_REVISIONS: &str =
+    "Resolve structural, formatting or move revisions in Word before cleaning this document.";
+
+#[derive(Default)]
+struct WordRevisions {
+    insertions: usize,
+    deletions: usize,
+    complex: bool,
+}
+
+fn word_revisions(xml: &str) -> WordRevisions {
+    let mut edits = WordRevisions::default();
+    let mut properties = 0usize;
+    let mut pos = 0;
+    while let Some(tag) = find_next_xml_tag(xml, pos) {
+        pos = tag.end;
+        if matches!(
+            tag.local,
+            "rPr" | "pPr" | "trPr" | "tcPr" | "tblPr" | "sectPr"
+        ) {
+            if tag.closing {
+                properties = properties.saturating_sub(1);
+            } else if !tag.self_closing {
+                properties += 1;
+            }
+        }
+        if tag.closing {
+            continue;
+        }
+        match tag.local {
+            "ins" | "del" if properties > 0 || tag.self_closing => edits.complex = true,
+            "ins" => edits.insertions += 1,
+            "del" => edits.deletions += 1,
+            "rPrChange"
+            | "pPrChange"
+            | "tblPrChange"
+            | "tblGridChange"
+            | "tblPrExChange"
+            | "tcPrChange"
+            | "trPrChange"
+            | "sectPrChange"
+            | "cellIns"
+            | "cellDel"
+            | "cellMerge"
+            | "moveFrom"
+            | "moveTo"
+            | "moveFromRangeStart"
+            | "moveToRangeStart"
+            | "customXmlInsRangeStart"
+            | "customXmlDelRangeStart"
+            | "customXmlMoveFromRangeStart"
+            | "customXmlMoveToRangeStart"
+            | "numberingChange"
+            | "conflictIns"
+            | "conflictDel" => edits.complex = true,
+            _ => {}
+        }
+    }
+    edits
+}
+
 fn collect_docx_review_metadata(
     archive: &ZipArchive<'_>,
     entries: &mut Vec<MetadataEntry>,
@@ -709,8 +894,18 @@ fn collect_docx_review_metadata(
             continue;
         };
 
-        let insertions = count_start_tags(&xml, &["ins", "moveTo"]);
-        let deletions = count_start_tags(&xml, &["del", "moveFrom"]);
+        check_picture_labels(&xml, entries);
+        let WordRevisions {
+            insertions,
+            deletions,
+            complex,
+        } = word_revisions(&xml);
+        if complex {
+            entries.push(MetadataEntry::limited(
+                "Complex Word revisions",
+                RESOLVE_WORD_REVISIONS,
+            ));
+        }
         let revision_ids = count_attrs_with_local_prefix(&xml, "rsid");
 
         for author in collect_attr_values(&xml, "author") {
@@ -719,16 +914,16 @@ fn collect_docx_review_metadata(
 
         if insertions > 0 {
             entries.push(MetadataEntry {
-                category: "Review data".to_string(),
+                category: TRACKED_EDITS.into(),
                 name: format!("Tracked insertions in {}", name),
-                value: format!("{insertions} present; removed during DOCX cleaning"),
+                value: format!("{insertions} present. Accepting changes keeps the inserted text."),
             });
         }
         if deletions > 0 {
             entries.push(MetadataEntry {
-                category: "Review data".to_string(),
+                category: TRACKED_EDITS.into(),
                 name: format!("Tracked deletions in {}", name),
-                value: format!("{deletions} present; removed during DOCX cleaning"),
+                value: format!("{deletions} present. Accepting changes discards the deleted text."),
             });
         }
         if revision_ids > 0 {
@@ -772,6 +967,8 @@ fn collect_xlsx_review_metadata(
     entries: &mut Vec<MetadataEntry>,
     total_bytes: &mut usize,
 ) {
+    formulas::review(archive, entries);
+    edits::workbook::review(archive, entries);
     for entry in &archive.entries {
         if is_xlsx_review_part(&entry.name) {
             *total_bytes += entry.uncompressed_size as usize;
@@ -784,12 +981,74 @@ fn collect_xlsx_review_metadata(
     }
 }
 
+// Image names often double as alternative text or object identifiers.
+// Removing them indiscriminately can change accessibility or behavior.
+fn picture_label_warning(entries: &mut Vec<MetadataEntry>) {
+    if !entries.iter().any(|e| e.name == "Picture filename") {
+        entries.push(MetadataEntry::limited(
+            "Picture filename",
+            "A picture name or description looks like a filename. Check object names and replace revealing alternative text with an accurate description.",
+        ));
+    }
+}
+
+fn check_picture_labels(xml: &str, entries: &mut Vec<MetadataEntry>) {
+    if !xml.contains("cNvPr") && !xml.contains("docPr") {
+        return;
+    }
+    let mut pos = 0;
+    while let Some(tag) = find_next_xml_tag(xml, pos) {
+        pos = tag.end;
+        if tag.closing || !matches!(tag.local, "cNvPr" | "docPr") {
+            continue;
+        }
+        if parse_xml_attrs(xml, tag.attrs_start, tag.attrs_end)
+            .iter()
+            .any(|attr| {
+                matches!(local_name(&attr.name), "name" | "descr" | "title")
+                    && is_embedded_image_candidate(attr.value.trim())
+            })
+        {
+            picture_label_warning(entries);
+            break;
+        }
+    }
+}
+
 fn collect_pptx_review_metadata(
     archive: &ZipArchive<'_>,
     entries: &mut Vec<MetadataEntry>,
     total_bytes: &mut usize,
 ) {
     for entry in &archive.entries {
+        let lower = entry.name.to_ascii_lowercase();
+        if lower.starts_with("ppt/notesslides/") && lower.ends_with(".xml") {
+            if archive
+                .read_xml(&entry.name)
+                .ok()
+                .flatten()
+                .is_some_and(|xml| edits::presentations::empty_notes(&xml, false))
+            {
+                continue;
+            }
+            entries.push(MetadataEntry::limited(
+                "Presenter notes",
+                "The original notes part is preserved. Check speaker notes before sharing.",
+            ));
+            break;
+        }
+    }
+    for entry in &archive.entries {
+        if entry.name.starts_with("ppt/slides/") && entry.name.ends_with(".xml") {
+            match archive.read_xml(&entry.name) {
+                Ok(Some(xml)) => check_picture_labels(&xml, entries),
+                Ok(None) => {}
+                Err(_) => entries.push(MetadataEntry::limited(
+                    "Slide images",
+                    "Picture names could not be inspected.",
+                )),
+            }
+        }
         if is_pptx_review_part(&entry.name) {
             *total_bytes += entry.uncompressed_size as usize;
             entries.push(MetadataEntry {
@@ -844,6 +1103,7 @@ fn is_removed_part_for_kind(name: &str, kind: OoxmlKind) -> bool {
 
 fn is_docx_editable_part(name: &str) -> bool {
     name == "word/document.xml"
+        || name == "word/glossary/document.xml"
         || name == "word/settings.xml"
         || name == "word/footnotes.xml"
         || name == "word/endnotes.xml"
@@ -961,16 +1221,15 @@ fn clean_word_content(xml: &str) -> String {
         xml,
         &[
             "del",
-            "moveFrom",
             "commentRangeStart",
             "commentRangeEnd",
             "commentReference",
             "rsids",
-            "trackRevisions",
         ],
     );
-    let flattened = unwrap_xml_elements(&without_deleted, &["ins", "moveTo"]);
-    strip_attrs_by_local_name(&flattened, &["author", "date", "initials"], &["rsid"])
+    let flattened = unwrap_xml_elements(&without_deleted, &["ins"]);
+    let cleaned = strip_attrs_by_local_name(&flattened, &["author", "date", "initials"], &["rsid"]);
+    labels::word_picture_names(cleaned)
 }
 
 fn collect_odf_metadata(
@@ -1011,10 +1270,77 @@ fn collect_odf_metadata(
         }
     }
 
-    for name in ["content.xml", "settings.xml"] {
-        let Ok(Some(xml)) = archive.read_xml(name) else {
-            continue;
+    for name in ["content.xml", "settings.xml", "styles.xml"] {
+        let xml = match archive.read_xml(name) {
+            Ok(Some(xml)) => xml,
+            Ok(None) => continue,
+            Err(_) => {
+                entries.push(MetadataEntry::limited(
+                    name,
+                    "This part could not be inspected for review history.",
+                ));
+                continue;
+            }
         };
+        if count_start_tags(
+            &xml,
+            &[
+                "changed-region",
+                "change-info",
+                "change",
+                "change-start",
+                "change-end",
+            ],
+        ) > 0
+            || (count_start_tags(&xml, &["tracked-changes"]) > 0
+                && !edits::empty_tracking_setting(&xml))
+        {
+            entries.push(MetadataEntry::limited(
+                format!("Tracked changes in {name}"),
+                "Deleted text can still appear on the page or in a PDF export. Review change history, names and edit dates before sharing.",
+            ));
+        }
+        if name == "content.xml" {
+            if labels::odf_reviewers(&xml).is_some() {
+                entries.push(MetadataEntry::limited(
+                    ODF_AUTHORS,
+                    "Reviewer names are kept unless you choose to replace them. That choice can change the colors used to show edits.",
+                ));
+            }
+            if count_start_tags(&xml, &["notes"]) > 0
+                && !edits::presentations::empty_notes(&xml, true)
+            {
+                entries.push(MetadataEntry::limited(
+                    "Presenter notes",
+                    "Check speaker notes in the original presentation before sharing.",
+                ));
+            }
+        }
+        if ((name == "content.xml" && collect_attr_values(&xml, "display").contains("false"))
+            || (matches!(name, "content.xml" | "styles.xml") && edits::hidden_table_style(&xml)))
+            && !entries.iter().any(|e| e.name == "Hidden content")
+        {
+            entries.push(MetadataEntry::limited(
+                "Hidden content",
+                "Some workbook or document content may be hidden. Check hidden sheets and styles before sharing.",
+            ));
+        }
+        if name == "content.xml"
+            && extract_text_values(&xml, "desc")
+                .iter()
+                .any(|v| is_embedded_image_candidate(v.trim()))
+        {
+            picture_label_warning(entries);
+        }
+        if name == "styles.xml" {
+            if count_start_tags(&xml, &["annotation"]) > 0 {
+                entries.push(MetadataEntry::limited(
+                    "Style annotations",
+                    "Annotations in styles.xml are preserved.",
+                ));
+            }
+            continue;
+        }
         let annotations = count_start_tags(&xml, &["annotation"]);
         let authors = collect_attr_values(&xml, "creator");
         if annotations > 0 {
@@ -1062,6 +1388,14 @@ fn collect_epub_metadata(
         return;
     };
 
+    // Even a replacement identifier can link identical copies. Do not use
+    // the shape of an incoming UUID to infer that a book was cleaned.
+    for id in extract_text_values(&xml, "identifier") {
+        entries.push(MetadataEntry::limited(
+            "Book identifier",
+            format!("{id} — EPUB requires an ID. Matching copies can be linked."),
+        ));
+    }
     let mut package_entries = removable_epub_metadata_entries(&xml);
     if !package_entries.is_empty() {
         *total_bytes += package_entry.uncompressed_size as usize;
@@ -1097,7 +1431,7 @@ fn collect_embedded_image_metadata(
     let mut unverifiable_count = 0usize;
 
     for entry in &archive.entries {
-        if !is_embedded_image_candidate(&entry.name) {
+        if !archive.image_candidate(entry) {
             continue;
         }
         let Ok(Some(data)) = archive.read_entry(&entry.name, MAX_EMBEDDED_IMAGE_BYTES) else {
@@ -1111,21 +1445,32 @@ fn collect_embedded_image_metadata(
             unverifiable_count += 1;
             continue;
         }
+        if let Err(reason) = crate::validate_detected_file(&data, &detected) {
+            entries.push(MetadataEntry::limited(
+                "Embedded image",
+                format!("An embedded image cannot be cleaned. {reason}"),
+            ));
+            continue;
+        }
 
         let info = crate::extract_detected_metadata(&data, &detected);
         if info.metadata_found.is_empty() {
             continue;
         }
 
-        let embedded_count = info.metadata_found.len();
+        let embedded_count = info
+            .metadata_found
+            .iter()
+            .filter(|field| field.category != LIMITED_VERIFICATION_CATEGORY)
+            .count();
         *total_bytes += info.total_metadata_bytes;
-        entries.push(MetadataEntry {
-            category: "Embedded image metadata".to_string(),
-            name: entry.name.clone(),
-            value: format!(
-                "{embedded_count} metadata entries inside packaged image; removed during cleaning"
-            ),
-        });
+        if embedded_count > 0 {
+            entries.push(MetadataEntry {
+                category: "Embedded image metadata".to_string(),
+                name: entry.name.clone(),
+                value: format!("{embedded_count} reported field(s) inside this packaged image"),
+            });
+        }
         for embedded in info.metadata_found {
             if embedded.category == LIMITED_VERIFICATION_CATEGORY {
                 entries.push(MetadataEntry {
@@ -1148,7 +1493,8 @@ fn collect_embedded_image_metadata(
             category: LIMITED_VERIFICATION_CATEGORY.to_string(),
             name: "Embedded package images".to_string(),
             value: format!(
-                "{unverifiable_count} packaged image(s) preserved without cleaning because the content could not be read as a supported image format"
+                "Could not check {unverifiable_count} embedded media {}. The original data was kept.",
+                if unverifiable_count == 1 { "item" } else { "items" }
             ),
         });
     }
@@ -1160,12 +1506,28 @@ fn is_embedded_image_candidate(name: &str) -> bool {
     };
     matches!(
         extension.to_ascii_lowercase().as_str(),
-        "jpg" | "jpeg" | "png" | "webp" | "gif" | "tif" | "tiff" | "svg"
+        "jpg"
+            | "jpeg"
+            | "jfif"
+            | "jpe"
+            | "png"
+            | "webp"
+            | "gif"
+            | "tif"
+            | "tiff"
+            | "svg"
+            | "heic"
+            | "heif"
+            | "avif"
+            | "bmp"
+            | "wmf"
+            | "emf"
+            | "jp2"
     )
 }
 
 fn is_cleanable_embedded_image_type(file_type: &str) -> bool {
-    matches!(file_type, "jpeg" | "png" | "webp" | "gif" | "tiff" | "svg")
+    file_type == "svg" || crate::is_supported_raster(file_type)
 }
 
 fn removable_epub_metadata_entries(xml: &str) -> Vec<MetadataEntry> {
@@ -1185,16 +1547,6 @@ fn removable_epub_metadata_entries(xml: &str) -> Vec<MetadataEntry> {
                 name: tag.local.to_string(),
                 value: epub_element_text(xml, &tag).unwrap_or_else(|| "Present".to_string()),
             });
-        } else if tag.local == "identifier" {
-            if let Some(value) = epub_element_text(xml, &tag) {
-                if value != EPUB_IDENTIFIER_REPLACEMENT {
-                    entries.push(MetadataEntry {
-                        category: "EPUB metadata".to_string(),
-                        name: "identifier".to_string(),
-                        value,
-                    });
-                }
-            }
         } else if tag.local == "meta" {
             let property = attr_value(&attrs, "property")
                 .unwrap_or_default()
@@ -1287,28 +1639,159 @@ fn is_removable_epub_meta_tag(attrs: &[XmlAttr]) -> bool {
     true
 }
 
-fn clean_epub_package(xml: &str) -> String {
+fn clean_epub_package(xml: &str) -> Result<String, String> {
+    let mut primary_id = None;
+    let mut pos = 0;
+    while let Some(tag) = find_next_xml_tag(xml, pos) {
+        pos = tag.end;
+        if tag.closing || !matches!(tag.local, "package" | "item") {
+            continue;
+        }
+        let attrs = parse_xml_attrs(xml, tag.attrs_start, tag.attrs_end);
+        if tag.local == "package" {
+            primary_id = attr_value(&attrs, "unique-identifier");
+        } else if attr_value(&attrs, "media-type").as_deref() == Some("application/x-dtbncx+xml")
+            && !attr_value(&attrs, "href").is_some_and(|s| s.to_ascii_lowercase().ends_with(".ncx"))
+        {
+            return Err("Cannot match this EPUB's navigation file to its book identifier.".into());
+        }
+    }
+    let primary_id = primary_id
+        .filter(|s| !s.is_empty())
+        .ok_or("Missing EPUB unique-identifier")?;
     let without_optional_dc = remove_xml_elements(xml, EPUB_REMOVABLE_DC_ELEMENTS);
     let without_optional_meta =
         remove_xml_elements_where(&without_optional_dc, &["meta"], |attrs| {
             is_removable_epub_meta_tag(attrs)
         });
     let without_links = remove_xml_elements(&without_optional_meta, &["link"]);
-    let normalized_identifier = replace_xml_element_text(&without_links, &["identifier"], |_| {
-        EPUB_IDENTIFIER_REPLACEMENT.to_string()
+    let only_primary = remove_xml_elements_where(&without_links, &["identifier"], |attrs| {
+        attr_value(attrs, "id").as_ref() != Some(&primary_id)
     });
+    // A replacement UUID must never be labeled as an ISBN in an EPUB 2 OPF.
+    let without_scheme = strip_attrs_by_local_name(&only_primary, &["scheme"], &[]);
+    let normalized_identifier = replace_xml_element_text(&without_scheme, &["identifier"], |_| {
+        EPUB_ID_MARKER.to_string()
+    });
+    if count_start_tags(&normalized_identifier, &["identifier"]) != 1
+        || extract_text_values(&normalized_identifier, "identifier") != [EPUB_ID_MARKER]
+    {
+        return Err("Cannot identify the primary EPUB identifier.".into());
+    }
+    Ok(replace_xml_element_text(
+        &normalized_identifier,
+        &["meta"],
+        |attrs| {
+            let property = attr_value(attrs, "property")
+                .unwrap_or_default()
+                .trim()
+                .to_ascii_lowercase();
+            if property == "dcterms:modified" {
+                EPUB_MODIFIED_REPLACEMENT.to_string()
+            } else {
+                String::new()
+            }
+        },
+    ))
+}
 
-    replace_xml_element_text(&normalized_identifier, &["meta"], |attrs| {
-        let property = attr_value(attrs, "property")
-            .unwrap_or_default()
-            .trim()
-            .to_ascii_lowercase();
-        if property == "dcterms:modified" {
-            EPUB_MODIFIED_REPLACEMENT.to_string()
-        } else {
-            String::new()
+// The navigation file in EPUB 2 (also used by some EPUB 3 editions) can
+// repeat the book ID. Change only its UID field, never arbitrary book text.
+fn replace_ncx_identifier(xml: &str, id: &str) -> Result<String, String> {
+    let mut out = String::new();
+    let mut pos = 0;
+    let mut copied = 0;
+    while let Some(tag) = find_next_xml_tag(xml, pos) {
+        pos = tag.end;
+        if tag.closing || tag.local != "meta" {
+            continue;
         }
-    })
+        let attrs = parse_xml_attrs(xml, tag.attrs_start, tag.attrs_end);
+        if attr_value(&attrs, "name").as_deref() != Some("dtb:uid") {
+            continue;
+        }
+        let content = attrs
+            .iter()
+            .find(|attr| attr.name == "content")
+            .ok_or("Missing EPUB navigation identifier value")?;
+        out.push_str(&xml[copied..content.start]);
+        out.push_str(&format!(" content=\"{id}\""));
+        copied = content.end;
+    }
+    out.push_str(&xml[copied..]);
+    Ok(out)
+}
+
+fn rewrite_epub_identifiers(
+    archive: &ZipArchive<'_>,
+    removed: &BTreeSet<String>,
+    changed: &mut BTreeMap<String, Vec<u8>>,
+) -> Result<(), String> {
+    let package = epub_package_path(archive).ok_or("Missing EPUB package document")?;
+    let xml = archive
+        .read_xml(&package)?
+        .ok_or("Missing EPUB package document")?;
+    changed.insert(package.clone(), clean_epub_package(&xml)?.into_bytes());
+    let mut navigation = Vec::new();
+    for name in archive
+        .by_name
+        .keys()
+        .filter(|n| n.to_ascii_lowercase().ends_with(".ncx"))
+    {
+        let xml = archive
+            .read_xml(name)?
+            .ok_or("Missing EPUB navigation document")?;
+        let xml = remove_xml_elements(&xml, &["docAuthor"]);
+        changed.insert(
+            name.clone(),
+            replace_ncx_identifier(&xml, EPUB_ID_MARKER)?.into_bytes(),
+        );
+        navigation.push(name);
+    }
+
+    // Hash length-prefixed, sorted, uncompressed entries after all cleaning.
+    // Neither deleted data nor ZIP timestamps, compression or entry order
+    // contribute to the ID. Stream unchanged entries to bound peak memory.
+    let mut digest = Sha256::new();
+    digest.update(b"metadata-remover/epub/v1\0");
+    for (name, index) in &archive.by_name {
+        if removed.contains(name) {
+            continue;
+        }
+        digest.update((name.len() as u64).to_le_bytes());
+        digest.update(name.as_bytes());
+        if let Some(data) = changed.get(name) {
+            digest.update((data.len() as u64).to_le_bytes());
+            digest.update(data);
+        } else {
+            let entry = &archive.entries[*index];
+            digest.update(u64::from(entry.uncompressed_size).to_le_bytes());
+            archive.visit_entry(entry, |chunk| digest.update(chunk))?;
+        }
+    }
+    // RFC 9562 UUIDv8, using the first 128 digest bits except version/variant.
+    let mut bytes = [0_u8; 16];
+    bytes.copy_from_slice(&digest.finalize()[..16]);
+    bytes[6] = (bytes[6] & 0x0f) | 0x80;
+    bytes[8] = (bytes[8] & 0x3f) | 0x80;
+    let hex = format!("{:032x}", u128::from_be_bytes(bytes));
+    let id = format!(
+        "urn:uuid:{}-{}-{}-{}-{}",
+        &hex[..8],
+        &hex[8..12],
+        &hex[12..16],
+        &hex[16..20],
+        &hex[20..32]
+    );
+    let opf = std::str::from_utf8(&changed[&package]).map_err(|_| "Invalid EPUB package XML")?;
+    let opf = replace_xml_element_text(opf, &["identifier"], |_| id.clone());
+    changed.insert(package, opf.into_bytes());
+    for name in navigation {
+        let xml = std::str::from_utf8(&changed[name]).map_err(|_| "Invalid EPUB navigation XML")?;
+        let xml = replace_ncx_identifier(xml, &id)?;
+        changed.insert(name.clone(), xml.into_bytes());
+    }
+    Ok(())
 }
 
 fn build_zip(
@@ -1509,6 +1992,11 @@ fn write_central_header(out: &mut Vec<u8>, record: &CentralRecord) -> Result<(),
 }
 
 fn extract_text_values(xml: &str, local_name: &str) -> Vec<String> {
+    // XML names are case-sensitive and appear literally in the source.
+    // Skip tokenization only when the requested name is absent.
+    if !xml.contains(local_name) {
+        return Vec::new();
+    }
     let mut values = Vec::new();
     let mut search_pos = 0;
 
@@ -1550,6 +2038,9 @@ fn collect_custom_property_names(xml: &str) -> Vec<String> {
 }
 
 fn collect_attr_values(xml: &str, attr_local_name: &str) -> BTreeSet<String> {
+    if !xml.contains(attr_local_name) {
+        return BTreeSet::new();
+    }
     let mut values = BTreeSet::new();
     let mut search_pos = 0;
 
@@ -1569,6 +2060,9 @@ fn collect_attr_values(xml: &str, attr_local_name: &str) -> BTreeSet<String> {
 }
 
 fn count_start_tags(xml: &str, local_names: &[&str]) -> usize {
+    if !local_names.iter().any(|name| xml.contains(*name)) {
+        return 0;
+    }
     let mut count = 0;
     let mut search_pos = 0;
     while let Some(tag) = find_next_xml_tag(xml, search_pos) {
@@ -1977,7 +2471,7 @@ fn to_u32(value: usize, error: &str) -> Result<u32, String> {
 mod tests {
     use super::*;
 
-    fn stored_zip(entries: &[(&str, &[u8])]) -> Vec<u8> {
+    pub(super) fn stored_zip(entries: &[(&str, &[u8])]) -> Vec<u8> {
         let mut out = Vec::new();
         let mut central = Vec::new();
 
@@ -2283,7 +2777,15 @@ mod tests {
     #[test]
     fn test_remove_metadata_strips_docx_properties_comments_and_tracked_changes() {
         let input = dirty_docx();
-        let cleaned = remove_metadata(&input).unwrap();
+        assert_eq!(
+            crate::required_change(&extract_metadata(&input)).as_deref(),
+            Some(crate::ACCEPT_REVISIONS)
+        );
+        assert!(crate::remove_metadata_bytes(&input)
+            .unwrap_err()
+            .contains("approval"));
+        assert!(crate::clean_detected_file(&input, "docx", crate::REMOVE_ATTACHMENTS).is_err());
+        let cleaned = crate::clean_detected_file(&input, "docx", crate::ACCEPT_REVISIONS).unwrap();
         let archive = parse_archive(&cleaned).unwrap();
         let cleaned_text = String::from_utf8_lossy(&cleaned);
 
@@ -2366,6 +2868,62 @@ mod tests {
     }
 
     #[test]
+    fn word_approval_applies_to_headers_but_does_not_disable_future_tracking() {
+        let settings =
+            b"<w:settings><w:trackRevisions/><w:rsids><w:rsid w:val='F0'/></w:rsids></w:settings>";
+        let future_only = docx_with_media(&[("word/settings.xml", settings)]);
+        assert_eq!(
+            crate::required_change(&extract_metadata(&future_only)),
+            None
+        );
+        let copy = remove_metadata(&future_only, "").unwrap();
+        let xml = parse_archive(&copy)
+            .unwrap()
+            .read_xml("word/settings.xml")
+            .unwrap()
+            .unwrap();
+        assert!(xml.contains("trackRevisions") && !xml.contains("rsid"));
+
+        for part in [
+            "word/header1.xml",
+            "word/footer1.xml",
+            "word/glossary/document.xml",
+        ] {
+            let data = docx_with_media(&[(part, b"<w:p><w:del><w:r><w:delText>Old</w:delText></w:r></w:del><w:ins><w:r><w:t>New</w:t></w:r></w:ins></w:p>")]);
+            assert_eq!(
+                crate::required_change(&extract_metadata(&data)).as_deref(),
+                Some(crate::ACCEPT_REVISIONS)
+            );
+            assert!(remove_metadata(&data, "").is_err());
+            let copy = remove_metadata(&data, crate::ACCEPT_REVISIONS).unwrap();
+            let xml = parse_archive(&copy)
+                .unwrap()
+                .read_xml(part)
+                .unwrap()
+                .unwrap();
+            assert_eq!(xml, "<w:p><w:r><w:t>New</w:t></w:r></w:p>");
+        }
+    }
+
+    #[test]
+    fn text_approval_cannot_accept_structural_word_revisions() {
+        for markup in [
+            "<w:rPr><w:del w:id='1'/></w:rPr>",
+            "<w:trPr><w:ins w:id='2'></w:ins></w:trPr>",
+            "<w:pPr><w:pPrChange w:id='3'/></w:pPr>",
+            "<w:moveFrom><w:r><w:t>Prior</w:t></w:r></w:moveFrom>",
+            "<w:tcPr><w:cellMerge w:id='4'/></w:tcPr>",
+        ] {
+            let data = docx_with_media(&[("word/header1.xml", markup.as_bytes())]);
+            assert_eq!(validate(&data).unwrap_err(), RESOLVE_WORD_REVISIONS);
+            assert_eq!(
+                remove_metadata(&data, crate::ACCEPT_REVISIONS).unwrap_err(),
+                RESOLVE_WORD_REVISIONS
+            );
+        }
+    }
+
+    #[test]
     fn test_embedded_docx_image_metadata_is_recursively_cleaned() {
         let image = sample_jpeg_with_xmp();
         let input = docx_with_media(&[("word/media/image1.jpg", image.as_slice())]);
@@ -2381,7 +2939,7 @@ mod tests {
             .iter()
             .any(|entry| entry.category == LIMITED_VERIFICATION_CATEGORY));
 
-        let cleaned = remove_metadata(&input).unwrap();
+        let cleaned = remove_metadata(&input, "").unwrap();
         assert!(!cleaned
             .windows(b"Hidden Cover Author".len())
             .any(|w| w == b"Hidden Cover Author"));
@@ -2392,6 +2950,33 @@ mod tests {
             "remaining metadata: {:?}",
             verification.metadata_found
         );
+    }
+
+    #[test]
+    fn package_photos_are_detected_even_with_generic_names() {
+        let heic =
+            include_bytes!("../tests/fixtures/real-device/apple-imageio-gps.heic").as_slice();
+        let jpg = include_bytes!("../tests/fixtures/real-device/apple-imageio-gps.jpg").as_slice();
+        for (name, image) in [
+            ("word/media/1.heic", heic),
+            ("word/media/portrait.JFIF", jpg),
+            ("word/media/1.bin", jpg),
+            ("assets/unnamed", jpg),
+        ] {
+            let input = docx_with_media(&[(name, image)]);
+            assert!(extract_metadata(&input)
+                .metadata_found
+                .iter()
+                .any(|e| e.name.starts_with(name)));
+            let cleaned = remove_metadata(&input, "").unwrap();
+            let output = parse_archive(&cleaned)
+                .unwrap()
+                .read_entry(name, MAX_EMBEDDED_IMAGE_BYTES)
+                .unwrap()
+                .unwrap();
+            assert_eq!(output, crate::remove_metadata_bytes(image).unwrap());
+            assert!(extract_metadata(&cleaned).metadata_found.is_empty());
+        }
     }
 
     #[test]
@@ -2406,7 +2991,7 @@ mod tests {
             .iter()
             .any(|entry| entry.name.contains("word/media/picture.png: XMP Data")));
 
-        let cleaned = remove_metadata(&input).unwrap();
+        let cleaned = remove_metadata(&input, "").unwrap();
         assert!(!cleaned
             .windows(b"Hidden Cover Author".len())
             .any(|w| w == b"Hidden Cover Author"));
@@ -2425,8 +3010,33 @@ mod tests {
             info.metadata_found
         );
 
-        let cleaned = remove_metadata(&input).unwrap();
+        let cleaned = remove_metadata(&input, "").unwrap();
         assert!(extract_metadata(&cleaned).metadata_found.is_empty());
+    }
+
+    #[test]
+    fn cleans_every_page_of_an_embedded_scan() {
+        let pages = crate::tiff::tests::labeled_pages(65);
+        let input = docx_with_media(&[("word/media/scan.tif", &pages)]);
+        let cleaned = remove_metadata(&input, "").unwrap();
+        let archive = parse_archive(&cleaned).unwrap();
+        let scan = archive
+            .read_entry("word/media/scan.tif", pages.len())
+            .unwrap()
+            .unwrap();
+        assert_eq!(scan, crate::tiff::remove_metadata(&pages).unwrap());
+        assert!(!scan.windows(3).any(|v| v == b"ABC"));
+    }
+
+    #[test]
+    fn rejects_a_package_when_an_embedded_scan_exceeds_the_page_limit() {
+        let pages = crate::tiff::tests::labeled_pages(1025);
+        let input = docx_with_media(&[("word/media/scan.tif", &pages)]);
+        let error = remove_metadata(&input, "").unwrap_err();
+        assert!(
+            error.contains("embedded TIFF") && error.contains("1024"),
+            "{error}"
+        );
     }
 
     #[test]
@@ -2452,9 +3062,10 @@ mod tests {
                     && entry.name == "Embedded package images"
             })
             .expect("limited verification note");
-        assert!(note
-            .value
-            .contains("1 packaged image(s) preserved without cleaning"));
+        assert_eq!(
+            note.value,
+            "Could not check 1 embedded media item. The original data was kept."
+        );
     }
 
     #[test]
@@ -2468,7 +3079,7 @@ mod tests {
         }));
 
         // The opaque bytes are preserved and stay flagged after cleaning.
-        let cleaned = remove_metadata(&input).unwrap();
+        let cleaned = remove_metadata(&input, "").unwrap();
         assert!(cleaned
             .windows(b"not an image at all".len())
             .any(|w| w == b"not an image at all"));
@@ -2498,7 +3109,7 @@ mod tests {
             .iter()
             .any(|entry| entry.value.contains("removed during PPTX cleaning")));
 
-        let cleaned = remove_metadata(&input).unwrap();
+        let cleaned = remove_metadata(&input, "").unwrap();
         let archive = parse_archive(&cleaned).unwrap();
         let cleaned_text = String::from_utf8_lossy(&cleaned);
 
@@ -2616,7 +3227,7 @@ mod tests {
             .iter()
             .any(|entry| entry.value.contains("removed during XLSX cleaning")));
 
-        let cleaned = remove_metadata(&input).unwrap();
+        let cleaned = remove_metadata(&input, "").unwrap();
         let archive = parse_archive(&cleaned).unwrap();
         let cleaned_text = String::from_utf8_lossy(&cleaned);
 
@@ -2715,7 +3326,7 @@ mod tests {
             .iter()
             .any(|entry| entry.value.contains("Alice Author")));
 
-        let cleaned = remove_metadata(&input).unwrap();
+        let cleaned = remove_metadata(&input, "").unwrap();
         let archive = parse_archive(&cleaned).unwrap();
         let cleaned_text = String::from_utf8_lossy(&cleaned);
         let content_xml = archive
@@ -2751,7 +3362,7 @@ mod tests {
         validate(&input).unwrap();
         assert!(extract_metadata(&input).metadata_found.is_empty());
 
-        let cleaned = remove_metadata(&input).unwrap();
+        let cleaned = remove_metadata(&input, "").unwrap();
         assert!(extract_metadata(&cleaned).metadata_found.is_empty());
     }
 
@@ -2797,16 +3408,15 @@ mod tests {
             .metadata_found
             .iter()
             .any(|entry| entry.value.contains("Secret Author")));
-        assert!(info
-            .metadata_found
-            .iter()
-            .any(|entry| entry.name == "identifier"));
+        assert!(info.metadata_found.iter().any(
+            |entry| entry.name == "Book identifier" && entry.value.contains("secret-device-id")
+        ));
         assert!(info
             .metadata_found
             .iter()
             .any(|entry| entry.name.contains("calibre")));
 
-        let cleaned = remove_metadata(&input).unwrap();
+        let cleaned = remove_metadata(&input, "").unwrap();
         let archive = parse_archive(&cleaned).unwrap();
         let opf = archive
             .read_xml("OPS/content.opf")
@@ -2832,10 +3442,11 @@ mod tests {
         }
         assert!(opf.contains("Keep Title"));
         assert!(opf.contains("cover-image"));
-        assert!(opf.contains(EPUB_IDENTIFIER_REPLACEMENT));
+        assert!(opf.contains("urn:uuid:"));
+        assert!(!opf.contains(EPUB_ID_MARKER));
         assert!(opf.contains(EPUB_MODIFIED_REPLACEMENT));
         validate(&cleaned).unwrap();
-        assert!(extract_metadata(&cleaned).metadata_found.is_empty());
+        assert_book_id_notice_only(&cleaned);
     }
 
     #[test]
@@ -2866,17 +3477,83 @@ mod tests {
             ("OPS/images/cover.jpg", cover.as_slice()),
         ]);
 
-        let cleaned = remove_metadata(&input).unwrap();
+        let cleaned = remove_metadata(&input, "").unwrap();
         assert!(!cleaned
             .windows(b"Hidden Cover Author".len())
             .any(|w| w == b"Hidden Cover Author"));
         assert!(!String::from_utf8_lossy(&cleaned).contains("secret-device-id"));
-        let verification = extract_metadata(&cleaned);
-        assert!(
-            verification.metadata_found.is_empty(),
-            "remaining metadata: {:?}",
-            verification.metadata_found
-        );
+        assert_book_id_notice_only(&cleaned);
+    }
+
+    fn assert_book_id_notice_only(cleaned: &[u8]) {
+        let entries = extract_metadata(cleaned).metadata_found;
+        assert_eq!(entries.len(), 1, "{entries:?}");
+        assert_eq!(entries[0].category, LIMITED_VERIFICATION_CATEGORY);
+        assert_eq!(entries[0].name, "Book identifier");
+    }
+
+    #[test]
+    fn epub_ids_follow_cleaned_content_and_match_navigation() {
+        let book = |old: &str, chapter: &[u8]| {
+            let opf = format!(
+                r#"<package unique-identifier="main"><metadata><dc:identifier>secondary</dc:identifier><dc:identifier id="main" opf:scheme="ISBN">{old}</dc:identifier><dc:creator>{old}</dc:creator><dc:title>Same title</dc:title></metadata></package>"#
+            );
+            let ncx = format!(
+                r#"<ncx><head><meta content='{old}' name="dtb:uid"/></head><docAuthor>{old}</docAuthor><navMap/></ncx>"#
+            );
+            stored_zip(&[
+                ("mimetype", EPUB_MIMETYPE.as_bytes()),
+                (
+                    "META-INF/container.xml",
+                    br#"<container><rootfile full-path="book.opf"/></container>"#,
+                ),
+                ("book.opf", opf.as_bytes()),
+                ("toc.ncx", ncx.as_bytes()),
+                ("chapter.xhtml", chapter),
+                ("META-INF/calibre_bookmarks.txt", old.as_bytes()),
+            ])
+        };
+        let clean = |old, body: &[u8]| remove_metadata(&book(old, body), "").unwrap();
+        let id = |data: &[u8]| {
+            let archive = parse_archive(data).unwrap();
+            let opf = archive.read_xml("book.opf").unwrap().unwrap();
+            assert!(
+                !opf.contains("secondary") && !opf.contains("ISBN") && !opf.contains("private")
+            );
+            let ids = extract_text_values(&opf, "identifier");
+            assert_eq!(ids.len(), 1);
+            let id = &ids[0];
+            assert!(id.starts_with("urn:uuid:") && id.len() == 45);
+            assert_eq!(&id[23..24], "8");
+            assert!(matches!(&id[28..29], "8" | "9" | "a" | "b"));
+            let ncx = archive.read_xml("toc.ncx").unwrap().unwrap();
+            assert!(ncx.contains(&format!("content=\"{id}\"")));
+            assert!(!ncx.contains("private"));
+            id.clone()
+        };
+        let first = clean("private1", b"first chapter");
+        assert_eq!(first, clean("private2", b"first chapter"));
+        assert_eq!(first, remove_metadata(&first, "").unwrap());
+        assert_ne!(id(&first), id(&clean("private1", b"second chapter")));
+    }
+
+    #[test]
+    fn epub_does_not_replace_ids_when_dependent_resources_could_break() {
+        for (extra, rootfiles, message) in [
+            ("META-INF/encryption.xml", 1, "protected"),
+            ("META-INF/signatures.xml", 1, "signed"),
+            ("other.opf", 2, "single edition"),
+            ("chapter.xhtml", 1, "primary EPUB identifier"),
+        ] {
+            let container = r#"<rootfile full-path="book.opf"/>"#.repeat(rootfiles);
+            let book = stored_zip(&[
+                ("mimetype", EPUB_MIMETYPE.as_bytes()),
+                ("META-INF/container.xml", container.as_bytes()),
+                ("book.opf", br#"<package unique-identifier="missing"><dc:identifier id="wrong">id</dc:identifier></package>"#),
+                (extra, b"<content/>"),
+            ]);
+            assert!(remove_metadata(&book, "").unwrap_err().contains(message));
+        }
     }
 
     #[test]
@@ -2922,7 +3599,7 @@ mod tests {
             Err("ZIP CRC mismatch in word/media/image1.bin".to_string())
         );
         assert_eq!(
-            remove_metadata(&input),
+            remove_metadata(&input, ""),
             Err("ZIP CRC mismatch in word/media/image1.bin".to_string())
         );
     }
@@ -2942,7 +3619,7 @@ mod tests {
             Err("ZIP compressed data mismatch in word/document.xml".to_string())
         );
         assert_eq!(
-            remove_metadata(&input),
+            remove_metadata(&input, ""),
             Err("ZIP compressed data mismatch in word/document.xml".to_string())
         );
     }
@@ -2955,5 +3632,98 @@ mod tests {
         let tag = find_next_xml_tag(&xml, 0).expect("valid tag after malformed candidates");
         assert_eq!(tag.local, "Types");
         assert_eq!(&xml[tag.start..tag.end], "<Types>");
+    }
+
+    #[test]
+    fn warns_about_retained_notes_hidden_sheets_and_odf_changes() {
+        let docs = [
+            (stored_zip(&[("[Content_Types].xml",b"<Types/>"),("ppt/presentation.xml",b"<p:presentation/>"),
+                ("ppt/notesSlides/notesSlide1.xml",b"<p:notes>Prior</p:notes>")]), "Presenter notes"),
+            (stored_zip(&[("[Content_Types].xml",b"<Types/>"),
+                ("xl/workbook.xml",br#"<workbook><sheets><sheet name="Prior" state="veryHidden"/></sheets></workbook>"#)]), "Hidden worksheets"),
+            (stored_zip(&[("mimetype",b"application/vnd.oasis.opendocument.text"),
+                ("content.xml",b"<office:text><text:tracked-changes><text:changed-region>Prior</text:changed-region></text:tracked-changes></office:text>")]), "Tracked changes in content.xml"),
+        ];
+        for (input, warning) in docs {
+            let approval = if warning == "Hidden worksheets" {
+                crate::ACKNOWLEDGE_HIDDEN_SHEET_RISK
+            } else {
+                ""
+            };
+            let copy = remove_metadata(&input, approval).unwrap();
+            let info = extract_metadata(&copy);
+            assert!(
+                info.metadata_found
+                    .iter()
+                    .any(|e| e.category == LIMITED_VERIFICATION_CATEGORY && e.name == warning),
+                "{warning}: {info:?}"
+            );
+            let zip = parse_archive(&copy).unwrap();
+            assert!(zip.entries.iter().any(|e| zip
+                .read_xml(&e.name)
+                .unwrap()
+                .is_some_and(|xml| xml.contains("Prior"))));
+        }
+    }
+
+    #[test]
+    fn reports_a_packaged_image_outside_the_supported_tiff_subset() {
+        let image = b"II*\0\x08\0\0\0\x01\0\x4a\x01\x0d\0\x01\0\0\0\0\0\0\0\0\0\0\0";
+        let doc = stored_zip(&[
+            ("[Content_Types].xml", b"<Types/>"),
+            ("word/document.xml", b"<w:document/>"),
+            ("word/media/image.tif", image),
+        ]);
+        let info = extract_metadata(&doc);
+        assert!(info
+            .metadata_found
+            .iter()
+            .any(|e| e.category == LIMITED_VERIFICATION_CATEGORY));
+        assert!(remove_metadata(&doc, "")
+            .unwrap_err()
+            .contains("embedded TIFF"));
+    }
+
+    #[test]
+    fn preserves_picture_alt_text_and_discloses_filename_like_labels() {
+        for (label, expect_review) in [("Project 12.jpg", true), ("Orchard in bloom", false)] {
+            let xml =
+                format!(r#"<p:sld><p:cNvPr id="1" name="Picture 1" descr="{label}"/></p:sld>"#);
+            let file = stored_zip(&[
+                ("[Content_Types].xml", b"<Types/>"),
+                ("ppt/presentation.xml", b"<p:presentation/>"),
+                ("ppt/slides/slide1.xml", xml.as_bytes()),
+            ]);
+            let copy = remove_metadata(&file, "").unwrap();
+            let retained = parse_archive(&copy)
+                .unwrap()
+                .read_xml("ppt/slides/slide1.xml")
+                .unwrap()
+                .unwrap();
+            assert_eq!(retained, xml);
+            assert_eq!(
+                extract_metadata(&copy)
+                    .metadata_found
+                    .iter()
+                    .any(|e| e.name == "Picture filename"),
+                expect_review
+            );
+        }
+    }
+
+    #[test]
+    fn detects_open_document_notes_and_hidden_content() {
+        let file = stored_zip(&[("mimetype",b"application/vnd.oasis.opendocument.presentation"),
+            ("content.xml",br#"<office:presentation><presentation:notes><text:p>Read this first</text:p></presentation:notes><style:table-properties table:display="false"/><svg:desc>Source.jpg</svg:desc></office:presentation>"#)]);
+        let copy = remove_metadata(&file, "").unwrap();
+        let fields = extract_metadata(&copy).metadata_found;
+        for name in ["Presenter notes", "Hidden content", "Picture filename"] {
+            assert!(
+                fields
+                    .iter()
+                    .any(|e| e.name == name && e.category == LIMITED_VERIFICATION_CATEGORY),
+                "{fields:?}"
+            );
+        }
     }
 }

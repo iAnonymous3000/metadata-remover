@@ -123,6 +123,10 @@ pub fn extract_metadata(data: &[u8]) -> MetadataInfo {
                     value: format!("{} bytes", chunk_data_len),
                 });
             }
+            b"ICCP" => entries.push(MetadataEntry::preserved_profile()),
+            b"EXIF"
+                if crate::jpeg::orientation_only(&data[data_start..data_end]).as_deref()
+                    == Some(&data[data_start..data_end]) => {}
             b"EXIF" => {
                 total_bytes += chunk_total_len;
                 entries.push(MetadataEntry {
@@ -190,6 +194,8 @@ pub fn remove_metadata(data: &[u8]) -> Result<Vec<u8>, String> {
 
     let mut offset = 12;
     let mut has_image_data = false;
+    let mut vp8x_flags = None;
+    let mut orientation = None;
     while offset + 8 <= riff_end {
         let chunk_type = &data[offset..offset + 4];
         let Some((data_start, data_end, padded_end)) = checked_chunk_bounds(offset, data, riff_end)
@@ -199,13 +205,20 @@ pub fn remove_metadata(data: &[u8]) -> Result<Vec<u8>, String> {
         let chunk_data = &data[data_start..data_end];
         has_image_data |= is_image_data_chunk(chunk_type);
 
-        if is_visual_chunk(chunk_type) {
+        if chunk_type == b"EXIF" && orientation.is_none() {
+            orientation = crate::jpeg::orientation_only(chunk_data);
+        } else if is_visual_chunk(chunk_type) {
             if chunk_type == b"VP8X" && !chunk_data.is_empty() {
+                vp8x_flags = Some(result.len() + 8);
                 let mut vp8x = chunk_data.to_vec();
                 vp8x[0] &= !(VP8X_FLAG_EXIF | VP8X_FLAG_XMP);
                 write_chunk(&mut result, chunk_type, &vp8x)?;
             } else {
+                let start = result.len() + 8;
                 write_chunk(&mut result, chunk_type, chunk_data)?;
+                if chunk_type == b"ICCP" {
+                    crate::icc::rename(&mut result[start..start + chunk_data.len()]);
+                }
             }
         }
 
@@ -219,6 +232,11 @@ pub fn remove_metadata(data: &[u8]) -> Result<Vec<u8>, String> {
         return Err("WebP missing image data chunk".to_string());
     }
 
+    if let Some(exif) = orientation {
+        let flags = vp8x_flags.ok_or("WebP orientation requires a VP8X header")?;
+        result[flags] |= VP8X_FLAG_EXIF;
+        write_chunk(&mut result, b"EXIF", &exif)?;
+    }
     let riff_size = u32::try_from(result.len().saturating_sub(8))
         .map_err(|_| "Cleaned WebP file is too large".to_string())?;
     result[4..8].copy_from_slice(&riff_size.to_le_bytes());
@@ -334,7 +352,8 @@ mod tests {
         let cleaned = remove_metadata(&input).unwrap();
         let info = extract_metadata(&cleaned);
 
-        assert!(info.metadata_found.is_empty());
+        assert_eq!(info.metadata_found.len(), 1);
+        assert_eq!(info.metadata_found[0].category, "Limited verification");
         assert!(cleaned.windows(b"profile".len()).any(|w| w == b"profile"));
         assert!(cleaned.windows(b"image".len()).any(|w| w == b"image"));
         assert!(!cleaned.windows(b"camera".len()).any(|w| w == b"camera"));
@@ -444,5 +463,36 @@ mod tests {
         assert_eq!(info.metadata_found.len(), 1);
         assert_eq!(info.metadata_found[0].category, "Trailing");
         assert_eq!(info.metadata_found[0].name, "Trailing Data");
+    }
+
+    #[test]
+    fn preserves_only_orientation_and_sets_the_matching_vp8x_flag() {
+        let minimal = b"MM\0*\0\0\0\x08\0\x01\x01\x12\0\x03\0\0\0\x01\0\x06\0\0\0\0\0\0";
+        for prefix in [b"".as_slice(), b"Exif\0\0"] {
+            let header = chunk(b"VP8X", &[VP8X_FLAG_EXIF, 0, 0, 0, 1, 0, 0, 1, 0, 0]);
+            let pixels = chunk(b"VP8 ", b"image");
+            let original = webp(&[
+                header.clone(),
+                pixels.clone(),
+                chunk(b"EXIF", &[prefix, minimal, b"private"].concat()),
+            ]);
+            let copy = remove_metadata(&original).unwrap();
+            assert_eq!(copy, webp(&[header, pixels, chunk(b"EXIF", minimal)]));
+            assert!(extract_metadata(&copy).metadata_found.is_empty());
+            assert_eq!(copy, remove_metadata(&copy).unwrap());
+        }
+    }
+
+    #[test]
+    fn changes_only_the_profile_description_in_webp() {
+        use crate::icc::tests::{expected, SAMPLE};
+        let file = |p: &[u8]| {
+            webp(&[
+                chunk(b"VP8X", &[32; 10]),
+                chunk(b"ICCP", p),
+                chunk(b"VP8L", b"image bytes"),
+            ])
+        };
+        assert_eq!(remove_metadata(&file(SAMPLE)).unwrap(), file(&expected()));
     }
 }

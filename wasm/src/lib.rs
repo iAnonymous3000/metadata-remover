@@ -2,8 +2,10 @@ use serde::{Deserialize, Serialize};
 use wasm_bindgen::prelude::*;
 
 mod bmff;
+mod content;
 mod flac;
 mod gif;
+mod icc;
 mod jpeg;
 mod mp3;
 mod ogg;
@@ -42,11 +44,66 @@ pub struct MetadataEntry {
     pub value: String,
 }
 
-#[derive(Serialize, Deserialize, Debug)]
+impl MetadataEntry {
+    fn limited(name: impl Into<String>, reason: impl Into<String>) -> Self {
+        Self {
+            category: "Limited verification".into(),
+            name: name.into(),
+            value: reason.into(),
+        }
+    }
+
+    fn preserved_profile() -> Self {
+        Self::limited(
+            "ICC color profile",
+            "Kept for color accuracy. Eligible display names are replaced. Other names, dates, device details and copyright may remain.",
+        )
+    }
+}
+
+#[derive(Serialize, Debug)]
 #[serde(rename_all = "camelCase")]
 pub struct AnalyzeResult {
     pub file_type: String,
     pub metadata: MetadataInfo,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub required_change: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub optional_change: Option<String>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    content_options: Vec<content::Choice>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    calc_on_open: Option<ooxml::CalcOnOpen>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    calc_text_cell: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    chart_may_change: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    calc_layout: Option<ooxml::CalcLayout>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    calc_also_zero: Option<bool>,
+}
+
+const REMOVE_ATTACHMENTS: &str = "removePdfAttachments";
+const ACCEPT_REVISIONS: &str = "acceptWordRevisions";
+const REPLACE_ODF_REVIEWERS: &str = "replaceOdfReviewers";
+const ACKNOWLEDGE_HIDDEN_SHEET_RISK: &str = "acknowledgeHiddenSheetRisk";
+
+// The UI can offer the relevant choice in advance. Each cleaner checks the
+// actual bytes independently, even for callers that skipped analysis.
+fn required_change(info: &MetadataInfo) -> Option<String> {
+    let (category, action) = match info.file_type.as_str() {
+        "pdf" => (pdf::ATTACHMENT, REMOVE_ATTACHMENTS),
+        "docx" => (ooxml::TRACKED_EDITS, ACCEPT_REVISIONS),
+        "xlsx" if ooxml::needs_sheet_approval(&info.metadata_found) => {
+            return Some(ACKNOWLEDGE_HIDDEN_SHEET_RISK.into());
+        }
+        _ => return None,
+    };
+    info.metadata_found
+        .iter()
+        .any(|entry| entry.category == category)
+        .then(|| action.to_string())
 }
 
 #[wasm_bindgen]
@@ -157,16 +214,22 @@ pub fn validate_file(data: &[u8]) -> Result<(), JsValue> {
     validate_file_bytes(data).map_err(|error| JsValue::from_str(&error))
 }
 
-fn remove_detected_metadata(data: &[u8], file_type: &str) -> Result<Vec<u8>, String> {
+fn remove_detected_metadata(
+    data: &[u8],
+    file_type: &str,
+    approved_change: &str,
+) -> Result<Vec<u8>, String> {
     match file_type {
         "jpeg" => jpeg::remove_metadata(data),
         "png" => png::remove_metadata(data),
-        "pdf" => pdf::remove_metadata(data),
+        "pdf" => pdf::remove_metadata(data, approved_change == REMOVE_ATTACHMENTS),
         "webp" => webp::remove_metadata(data),
         "tiff" => tiff::remove_metadata(data),
         "gif" => gif::remove_metadata(data),
         "avif" | "heic" | "heif" | "mp4" | "mov" => bmff::remove_metadata(data, file_type),
-        "docx" | "xlsx" | "pptx" | "odt" | "ods" | "odp" | "epub" => ooxml::remove_metadata(data),
+        "docx" | "xlsx" | "pptx" | "odt" | "ods" | "odp" | "epub" => {
+            ooxml::remove_metadata(data, approved_change)
+        }
         "mp3" => mp3::remove_metadata(data),
         "flac" => flac::remove_metadata(data),
         "wav" => wav::remove_metadata(data),
@@ -177,12 +240,37 @@ fn remove_detected_metadata(data: &[u8], file_type: &str) -> Result<Vec<u8>, Str
     }
 }
 
-pub fn remove_metadata_bytes(data: &[u8]) -> Result<Vec<u8>, String> {
-    let file_type = detect_file_type(data);
-    validate_detected_file(data, &file_type)?;
-    let cleaned = remove_detected_metadata(data, &file_type)?;
-    validate_cleaned_file(&cleaned, &file_type)?;
+fn clean_detected_file(
+    data: &[u8],
+    file_type: &str,
+    approved_change: &str,
+) -> Result<Vec<u8>, String> {
+    validate_detected_file(data, file_type)?;
+    let cleaned = remove_detected_metadata(data, file_type, approved_change)?;
+    validate_cleaned_file(&cleaned, file_type)?;
     Ok(cleaned)
+}
+
+pub fn remove_metadata_bytes(data: &[u8]) -> Result<Vec<u8>, String> {
+    clean_detected_file(data, &detect_file_type(data), "")
+}
+
+// Keep the same raster allowlist for package entries and SVG data URIs.
+// A nested SVG remains opaque inside SVG to avoid unbounded recursion.
+fn is_supported_raster(file_type: &str) -> bool {
+    matches!(
+        file_type,
+        "jpeg" | "png" | "webp" | "gif" | "tiff" | "heic" | "heif" | "avif"
+    )
+}
+
+// Returning the original image on failure would copy every field back into
+// the container, including fields we normally remove from standalone files.
+fn clean_embedded_image(data: &[u8], file_type: &str) -> Result<Vec<u8>, String> {
+    clean_detected_file(data, file_type, "").map_err(|reason| {
+        let format = file_type.to_ascii_uppercase();
+        format!("Could not clean an embedded {format} image. {reason}")
+    })
 }
 
 #[wasm_bindgen]
@@ -193,26 +281,115 @@ pub fn analyze_file(data: &[u8]) -> Result<JsValue, JsValue> {
     }
 
     let metadata = extract_detected_metadata(data, &file_type);
+    let required_change = required_change(&metadata);
+    let opening = if file_type == "xlsx" {
+        ooxml::opening_advice(data)
+    } else {
+        None
+    };
+    let chart_may_change = opening
+        .as_ref()
+        .is_some_and(|a| a.chart_may_change)
+        .then_some(true);
+    let calc_layout = opening.as_ref().and_then(|a| a.calc_layout);
+    let formulas = opening.and_then(|a| a.formulas);
     serialize_js(&AnalyzeResult {
+        chart_may_change,
+        calc_layout,
+        calc_also_zero: formulas
+            .as_ref()
+            .is_some_and(|a| a.also_zero)
+            .then_some(true),
+        calc_on_open: formulas.as_ref().map(|advice| advice.kind),
+        calc_text_cell: formulas
+            .filter(|_| required_change.is_none())
+            .and_then(|advice| advice.text_cell),
         file_type,
+        content_options: content::options(data, &metadata),
+        required_change,
+        optional_change: (matches!(metadata.file_type.as_str(), "odt" | "ods" | "odp")
+            && metadata.metadata_found.iter().any(|item| {
+                item.name == ooxml::ODF_AUTHORS && item.category == "Limited verification"
+            }))
+        .then(|| REPLACE_ODF_REVIEWERS.into()),
         metadata,
     })
 }
 
 #[wasm_bindgen]
 pub fn process_file(data: &[u8]) -> Result<JsValue, JsValue> {
-    let file_type = detect_file_type(data);
-    if let Err(error) = validate_detected_file(data, &file_type) {
-        return Err(wasm_file_error(&file_type, &error));
-    }
+    process_file_with_approval(data, "")
+}
 
-    let cleaned = remove_detected_metadata(data, &file_type)
-        .map_err(|error| wasm_file_error(&file_type, &error))?;
-    validate_cleaned_file(&cleaned, &file_type)
+/// Approve only the specific change offered by analyze_file for this input.
+#[wasm_bindgen]
+pub fn process_file_with_approval(data: &[u8], approved_change: &str) -> Result<JsValue, JsValue> {
+    process_selected(data, approved_change, &[])
+}
+
+/// Each content removal must be explicitly selected for this file. A required
+/// attachment approval is independent and cannot be implied by another choice.
+#[wasm_bindgen]
+pub fn process_file_with_options(
+    data: &[u8],
+    approved_change: &str,
+    removals: JsValue,
+) -> Result<JsValue, JsValue> {
+    let mismatch = || wasm_file_error(&detect_file_type(data), content::MISMATCH);
+    if !js_sys::Array::is_array(&removals) {
+        return Err(mismatch());
+    }
+    let values = removals.unchecked_into::<js_sys::Array>();
+    if values.length() as usize > content::MAX_SELECTIONS {
+        return Err(mismatch());
+    }
+    // The serde JS bridge reads known struct fields by name. Reject extra
+    // fields explicitly, including an accidentally forwarded "blocked" flag.
+    let mut selected = Vec::new();
+    for value in values.iter() {
+        if !value.is_object() || js_sys::Array::is_array(&value) {
+            return Err(mismatch());
+        }
+        let keys = js_sys::Object::keys(value.unchecked_ref::<js_sys::Object>());
+        if keys.length() != 2
+            || keys.iter().any(|k| k != "action" && k != "count")
+            || !js_sys::Number::is_safe_integer(&js_sys::Reflect::get(&value, &"count".into())?)
+            || !js_sys::Reflect::get(&value, &"action".into())?.is_string()
+        {
+            return Err(mismatch());
+        }
+        selected.push(serde_wasm_bindgen::from_value(value).map_err(|_| mismatch())?);
+    }
+    process_selected(data, approved_change, &selected)
+}
+
+fn process_selected(
+    data: &[u8],
+    approved_change: &str,
+    selected: &[content::Selection],
+) -> Result<JsValue, JsValue> {
+    let file_type = detect_file_type(data);
+    let cleaned = content::clean(data, &file_type, approved_change, selected)
         .map_err(|error| wasm_file_error(&file_type, &error))?;
     let verification = extract_detected_metadata(&cleaned, &file_type);
 
     let result = js_sys::Object::new();
+    if !selected.is_empty() {
+        if content::options(&cleaned, &verification)
+            .iter()
+            .any(|item| selected.iter().any(|s| s.action == item.action))
+        {
+            return Err(wasm_file_error(
+                &file_type,
+                "Could not verify the selected removals. No copy was created.",
+            ));
+        }
+        js_sys::Reflect::set(
+            &result,
+            &JsValue::from_str("appliedRemovals"),
+            &serialize_js(&selected)?,
+        )?;
+    }
     let cleaned_array = uint8_array_from_bytes(&cleaned);
     let verification_value = serialize_js(&verification)?;
     js_sys::Reflect::set(

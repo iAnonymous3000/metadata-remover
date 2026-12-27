@@ -7,7 +7,7 @@ license = "MIT"
 repository = "https://github.com/iAnonymous3000/metadata-remover"
 
 [package.metadata.wasm-pack.profile.release]
-wasm-opt = ["-Oz", "--enable-bulk-memory"]
+wasm-opt = ["-Oz", "--enable-bulk-memory", "--enable-nontrapping-float-to-int"]
 
 [lib]
 crate-type = ["cdylib", "rlib"]
@@ -17,9 +17,11 @@ wasm-bindgen = "0.2"
 js-sys = "0.3"
 serde = { version = "1.0", features = ["derive"] }
 serde-wasm-bindgen = "0.6"
-lopdf = { version = "0.43", default-features = false, features = ["wasm_js"] }
+lopdf = { version = "0.48", default-features = false, features = ["wasm_js"] }
 flate2 = "1.1"
 crc32fast = "1.5"
+sha2 = "0.11"
+roxmltree = "0.21"
 
 [profile.release]
 opt-level = "z"

@@ -19,14 +19,15 @@ const WASM_PATH = `${basePath}/wasm/metadata_remover.js`;
 
 let wasmModule = null;
 const fileState = createWorkerFileState();
-const canceledZipRequests = new Set();
+// A late cancel must not retain the ID of an already finished archive.
+const pendingZipRequests = new Set();
 const ready = initWasm();
 let messageQueue = Promise.resolve();
 
 self.addEventListener('message', (event) => {
     const message = event.data;
     if (message?.type === 'cancel-zip' && message.requestId) {
-        canceledZipRequests.add(message.requestId);
+        pendingZipRequests.delete(message.requestId);
         return;
     }
 
@@ -34,6 +35,7 @@ self.addEventListener('message', (event) => {
         return;
     }
 
+    if (message?.type === 'zip') pendingZipRequests.add(message.requestId);
     const generation = beginFileMessage(fileState, message);
     messageQueue = messageQueue.then(
         () => runQueuedMessage(message, generation),
@@ -44,12 +46,15 @@ self.addEventListener('message', (event) => {
 async function initWasm() {
     try {
         const wasm = await import(WASM_PATH);
-        await wasm.default();
+        const binary = await wasm.default();
+        if (![wasm, binary].every(api => typeof api?.process_file_with_approval === 'function' &&
+            typeof api?.process_file_with_options === 'function')) {
+            throw new Error('The file processor is out of date. Reload while online to update it.');
+        }
         wasmModule = wasm;
-        self.postMessage({ type: 'ready', version: wasm.version?.() });
-    } catch (e) {
-        self.postMessage({ type: 'fatal', error: errorToString(e) });
-        throw e;
+        self.postMessage({ type: 'ready', version: wasm.version?.(), supportsDocumentApproval: true, supportsContentRemoval: true });
+    } catch {
+        self.postMessage({ type: 'fatal', error: 'Could not load a compatible file processor. Reload while online to update it.' });
     }
 }
 
@@ -64,7 +69,7 @@ async function runQueuedMessage(message, generation) {
 async function handleMessage(message, generation) {
     try {
         await ready;
-        if (shouldSkipFileMessage(fileState, message, generation)) {
+        if (!wasmModule || shouldSkipFileMessage(fileState, message, generation)) {
             return;
         }
 
@@ -93,7 +98,7 @@ async function handleMessage(message, generation) {
         }
     } finally {
         if (message.type === 'zip') {
-            canceledZipRequests.delete(message.requestId);
+            pendingZipRequests.delete(message.requestId);
         }
     }
 }
@@ -121,6 +126,14 @@ async function analyzeFile(message, generation) {
         requestId: message.requestId,
         id: message.id,
         fileType: result.fileType,
+        requiredChange: result.requiredChange,
+        optionalChange: result.optionalChange,
+        calcOnOpen: result.calcOnOpen,
+        calcTextCell: result.calcTextCell,
+        chartMayChange: result.chartMayChange,
+        calcLayout: result.calcLayout,
+        calcAlsoZero: result.calcAlsoZero,
+        contentOptions: result.contentOptions,
         metadata: result.metadata
     });
 }
@@ -145,7 +158,9 @@ async function processFile(message, generation) {
 
     let result;
     try {
-        result = wasmModule.process_file(data);
+        result = message.removals?.length
+            ? wasmModule.process_file_with_options(data, message.approvedChange ?? '', message.removals)
+            : wasmModule.process_file_with_approval(data, message.approvedChange ?? '');
     } catch (e) {
         throw fileError(e?.fileType || wasmModule.detect_file_type(data), e);
     }
@@ -159,13 +174,14 @@ async function processFile(message, generation) {
         requestId: message.requestId,
         id: message.id,
         verification,
+        appliedRemovals: result.appliedRemovals,
         cleanedBuffer
     }, [cleanedBuffer]);
 }
 
 async function createZipDownload(message) {
     const zip = await createZip(message.entries || [], {
-        shouldCancel: () => canceledZipRequests.has(message.requestId),
+        shouldCancel: () => !pendingZipRequests.has(message.requestId),
         onProgress(progress) {
             self.postMessage({
                 type: 'zip-progress',

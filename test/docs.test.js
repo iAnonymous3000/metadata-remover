@@ -54,6 +54,9 @@ test('minimal docs keep parser limits visible without extra planning files', asy
     assert.match(readme, /Visual verification is limited to browser-renderable JPEG, PNG, WebP, AVIF, GIF, and cleaned SVG previews/);
     assert.match(readme, /SVG active content and external references are removed/);
     assert.match(readme, /SVG base64 data URIs holding supported raster images are decoded, recursively cleaned/);
+    assert.match(readme, /1,024 directories in total/);
+    assert.match(readme, /Free-text captions retain editable text/);
+    assert.match(readme, /Color profiles stay attached and trigger Review/);
     assert.match(readme, /Unknown\/private TIFF tags and uncommon or `ftyp`-less video variants/);
     assert.match(readme, /does not detect steganographic content/);
 });

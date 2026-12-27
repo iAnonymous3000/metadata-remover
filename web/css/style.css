@@ -374,13 +374,237 @@ body.file-drag-active::before {
     color: var(--text-muted);
     display: flex;
     flex-wrap: wrap;
-    gap: 1rem;
+    gap: 0.5rem 1rem;
     margin-top: 0.25rem;
+}
+
+.file-approval {
+    display: flex;
+    flex-basis: 100%;
+    align-items: flex-start;
+    gap: 0.5rem;
+    color: var(--text);
+    cursor: pointer;
+}
+
+.file-approval input {
+    flex: none;
+    width: 1rem;
+    height: 1rem;
+    margin-top: 0.15rem;
+    accent-color: var(--accent);
+}
+
+.removal-options, .removal-blocked, .removal-done {
+    flex-basis: 100%;
+    min-width: 0;
+}
+
+.removal-options summary {
+    color: var(--accent);
+    cursor: pointer;
+    min-height: 2rem;
+    line-height: 1.6;
+    padding: 0.3rem 0;
+    font-weight: 500;
+}
+
+.removal-options[open] {
+    border-top: 1px solid var(--border);
+    padding-top: 0.25rem;
+}
+
+.removal-options > p + p {
+    margin-top: 0.5rem;
+}
+
+.removal-option {
+    padding: 0.45rem 0 0.6rem;
+}
+
+.removal-option + .removal-option {
+    border-top: 1px solid var(--border);
+    padding-top: 0.8rem;
+}
+
+.removal-option .file-approval {
+    font-weight: 600;
+}
+
+.removal-option p {
+    margin: 0.25rem 0 0 1.5rem;
+    color: var(--text);
+    line-height: 1.5;
+}
+
+.removal-option:has(input:checked) p,
+.removal-options:has(input:checked) summary,
+.removal-blocked {
+    color: var(--warning);
+}
+
+.file-approval:has(input:disabled) {
+    color: var(--text-muted);
+    cursor: default;
+}
+
+.removal-done {
+    color: var(--text);
+    font-weight: 500;
+}
+
+.formula-review {
+    flex-basis: 100%;
+    border-left: 3px solid var(--warning);
+    padding-left: 0.75rem;
+    color: var(--text);
+    line-height: 1.5;
+}
+
+.formula-review strong {
+    display: block;
+    color: var(--warning);
+}
+
+/* Keep the status beside the filename as the explanation expands. */
+@media (min-width: 601px) {
+    .file-item:has(.formula-review) {
+        align-items: flex-start;
+    }
+
+    .file-item:has(.formula-review) .file-status {
+        min-height: 2.75rem;
+    }
+}
+
+#removal-dialog {
+    color: var(--text);
+    background: var(--bg-secondary);
+    border: 1px solid var(--border);
+    border-radius: 12px;
+    width: min(35rem, calc(100% - 2rem));
+    max-height: 90vh;
+    max-height: 90dvh;
+    padding: 0;
+    margin: auto;
+    overflow: hidden;
+    font-size: 0.9375rem;
+    line-height: 1.5;
+}
+
+#removal-dialog:not([open]) {
+    display: none;
+}
+
+#removal-dialog[open] {
+    display: flex;
+    flex-direction: column;
+}
+
+#removal-dialog::backdrop {
+    background: rgba(1, 4, 9, 0.82);
+}
+
+body:has(#removal-dialog[open]) {
+    overflow: hidden;
+}
+
+.removal-heading, .removal-footer {
+    padding: 1rem 1.25rem;
+    flex: none;
+}
+
+.removal-heading {
+    border-bottom: 1px solid var(--border);
+}
+
+.removal-heading h2 {
+    font-size: 1.25rem;
+    color: var(--focus);
+    margin-bottom: 0.25rem;
+}
+
+#removal-list {
+    padding: 0 1.25rem;
+    overflow-y: auto;
+    overscroll-behavior: contain;
+    overflow-wrap: anywhere;
+    outline-offset: -3px;
+}
+
+#removal-list section {
+    padding: 1rem 0;
+    margin: 0;
+}
+
+#removal-list section + section, .removal-footer {
+    border-top: 1px solid var(--border);
+}
+
+#removal-list h3 {
+    font-size: 1rem;
+    color: var(--focus);
+}
+
+#removal-list ul {
+    list-style: none;
+}
+
+#removal-list li {
+    margin-top: 0.75rem;
+}
+
+#removal-list strong {
+    color: var(--warning);
+}
+
+#removal-list > p {
+    margin: 0 0 1rem;
+}
+
+.removal-footer {
+    display: flex;
+    justify-content: flex-end;
+    gap: 0.75rem;
+}
+
+@media (max-width: 480px) {
+    .removal-heading, .removal-footer {
+        padding: 0.875rem 1rem;
+    }
+
+    #removal-list {
+        padding: 0 1rem;
+    }
+
+    .removal-footer {
+        flex-direction: column;
+        gap: 0.5rem;
+    }
+
+    .removal-footer .btn {
+        padding: 0.625rem 0.5rem;
+    }
+}
+
+@media (max-height: 500px) {
+    #removal-dialog[open] {
+        display: block;
+        overflow-y: auto;
+    }
+}
+
+.status-held {
+    color: var(--warning);
 }
 
 .metadata-count {
     color: var(--warning);
     overflow-wrap: anywhere;
+}
+
+.metadata-count.neutral {
+    color: var(--text-muted);
 }
 
 .metadata-count.clean {
@@ -446,7 +670,7 @@ body.file-drag-active::before {
 }
 
 .status-done {
-    color: var(--success);
+    color: var(--accent);
 }
 
 .status-warning {
@@ -485,8 +709,40 @@ body.file-drag-active::before {
 .actions {
     margin-top: 1.5rem;
     display: flex;
+    flex-wrap: wrap;
     gap: 1rem;
     justify-content: center;
+}
+
+.actions p, .actions .name-option {
+    width: 100%;
+    text-align: center;
+    font-size: 0.9rem;
+}
+
+.actions p {
+    color: var(--warning);
+}
+
+.name-option {
+    cursor: pointer;
+    padding: 0.6rem;
+}
+
+.zip-omitted {
+    color: var(--text);
+    font-weight: 600;
+}
+
+.zip-exclusion {
+    border: 1px solid var(--border);
+    border-radius: 8px;
+}
+
+.zip-exclusion span:last-child {
+    display: block;
+    margin-top: 0.25rem;
+    color: var(--text-muted);
 }
 
 .actions.hidden {
@@ -813,13 +1069,35 @@ footer {
     }
 
     .file-item {
-        flex-wrap: wrap;
+        display: grid;
+        grid-template-columns: 40px minmax(0, 1fr) auto;
+        row-gap: 0.75rem;
+    }
+
+    .file-info {
+        grid-column: 2 / -1;
+    }
+
+    /* Give the warning and its approval the full width below the name. */
+    .file-item:has(.formula-review) .file-info {
+        display: contents;
+    }
+
+    .file-item:has(.formula-review) .file-name {
+        grid-column: 2 / -1;
+    }
+
+    .file-item:has(.formula-review) .file-meta {
+        grid-column: 1 / -1;
+        margin-top: 0;
+    }
+
+    .file-status {
+        grid-column: 1 / 3;
     }
 
     .file-actions {
-        width: 100%;
         justify-content: flex-end;
-        margin-top: 0.5rem;
     }
 
     .actions {

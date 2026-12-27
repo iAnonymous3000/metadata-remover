@@ -165,7 +165,7 @@ pub fn remove_metadata(data: &[u8]) -> Result<Vec<u8>, String> {
     let without_active_closings = remove_closing_elements_any(&without_active, &ACTIVE_ELEMENTS);
     let without_external_styles = remove_external_style_elements(&without_active_closings);
     let without_attrs = strip_removable_attrs(&without_external_styles);
-    let with_clean_data_uris = clean_embedded_data_uri_images(&without_attrs);
+    let with_clean_data_uris = clean_embedded_data_uri_images(&without_attrs)?;
     Ok(with_clean_data_uris.into_bytes())
 }
 
@@ -513,15 +513,27 @@ fn collect_embedded_data_uri_metadata(
                     Some(info) if info.metadata_found.is_empty() => {}
                     Some(info) => {
                         *total_bytes += info.total_metadata_bytes;
-                        entries.push(MetadataEntry {
-                            category: "Embedded image metadata".to_string(),
-                            name: "Embedded data URI image".to_string(),
-                            value: format!(
-                                "{} metadata entries inside embedded {} image; removed during SVG cleaning",
-                                info.metadata_found.len(),
-                                info.file_type
-                            ),
-                        });
+                        let mut count = 0;
+                        for field in info.metadata_found {
+                            if field.category == LIMITED_VERIFICATION_CATEGORY {
+                                entries.push(MetadataEntry::limited(
+                                    format!("Embedded image / {}", field.name),
+                                    field.value,
+                                ));
+                            } else {
+                                count += 1;
+                            }
+                        }
+                        if count > 0 {
+                            entries.push(MetadataEntry {
+                                category: "Embedded image metadata".to_string(),
+                                name: "Embedded data URI image".to_string(),
+                                value: format!(
+                                    "{count} detected field(s) in embedded {} image",
+                                    info.file_type
+                                ),
+                            });
+                        }
                     }
                     None => opaque_count += 1,
                 }
@@ -537,17 +549,16 @@ fn collect_embedded_data_uri_metadata(
             category: LIMITED_VERIFICATION_CATEGORY.to_string(),
             name: "Embedded data URI content".to_string(),
             value: format!(
-                "{opaque_count} data URI reference(s) preserved; the embedded content could not be verified or cleaned"
+                "{opaque_count} data URI reference(s) could not be verified. Unrecognized content can remain in the file."
             ),
         });
     }
 }
 
 // Rewrites url-attribute base64 data URIs whose payload is a supported raster
-// image with the recursively cleaned payload. Anything else (CSS references,
-// non-base64 payloads, nested SVG, unreadable content) is left untouched and
-// stays flagged as limited verification by extraction.
-fn clean_embedded_data_uri_images(text: &str) -> String {
+// image with the recursively cleaned payload. Unknown formats, CSS references
+// and nested SVG stay flagged. Recognized raster errors stop the download.
+fn clean_embedded_data_uri_images(text: &str) -> Result<String, String> {
     let mut out = String::with_capacity(text.len());
     let mut copy_pos = 0usize;
     let mut search = 0usize;
@@ -565,7 +576,7 @@ fn clean_embedded_data_uri_images(text: &str) -> String {
             if !is_url_attr(local_name(&attr.name)) || !is_data_uri_value(&attr.value) {
                 continue;
             }
-            let Some(cleaned) = cleaned_data_uri_value(&text[attr.value_start..attr.value_end])
+            let Some(cleaned) = cleaned_data_uri_value(&text[attr.value_start..attr.value_end])?
             else {
                 continue;
             };
@@ -576,7 +587,7 @@ fn clean_embedded_data_uri_images(text: &str) -> String {
         search = end;
     }
     out.push_str(&text[copy_pos..]);
-    out
+    Ok(out)
 }
 
 // Returns (header, payload bytes, detected type) when the raw attribute value
@@ -594,7 +605,7 @@ fn decoded_data_uri_raster(raw_value: &str) -> Option<(String, Vec<u8>, String)>
     }
     let bytes = base64_decode(payload)?;
     let detected = crate::detect_file_type(&bytes);
-    is_cleanable_data_uri_image_type(&detected).then(|| (header.to_string(), bytes, detected))
+    crate::is_supported_raster(&detected).then(|| (header.to_string(), bytes, detected))
 }
 
 fn verifiable_data_uri_info(raw_value: &str) -> Option<MetadataInfo> {
@@ -603,16 +614,12 @@ fn verifiable_data_uri_info(raw_value: &str) -> Option<MetadataInfo> {
     Some(crate::extract_detected_metadata(&bytes, &detected))
 }
 
-fn cleaned_data_uri_value(raw_value: &str) -> Option<String> {
-    let (header, bytes, _) = decoded_data_uri_raster(raw_value)?;
-    let cleaned = crate::remove_metadata_bytes(&bytes).ok()?;
-    (cleaned != bytes).then(|| format!("{header},{}", base64_encode(&cleaned)))
-}
-
-// Nested SVG payloads stay opaque so cleaning cannot recurse through
-// arbitrarily nested vector documents.
-fn is_cleanable_data_uri_image_type(file_type: &str) -> bool {
-    matches!(file_type, "jpeg" | "png" | "webp" | "gif" | "tiff")
+fn cleaned_data_uri_value(raw_value: &str) -> Result<Option<String>, String> {
+    let Some((header, bytes, detected)) = decoded_data_uri_raster(raw_value) else {
+        return Ok(None);
+    };
+    let cleaned = crate::clean_embedded_image(&bytes, &detected)?;
+    Ok((cleaned != bytes).then(|| format!("{header},{}", base64_encode(&cleaned))))
 }
 
 fn strip_removable_attrs(text: &str) -> String {
@@ -1258,6 +1265,11 @@ mod tests {
                 && entry.name == "Embedded data URI content"
         }));
 
+        // A recognizable but incomplete JPEG cannot be cleaned.
+        assert!(remove_metadata(svg).unwrap_err().contains("embedded JPEG"));
+
+        // An unknown type and a CSS data URI remain visible as review items.
+        let svg = br#"<svg xmlns="http://www.w3.org/2000/svg"><image href="data:image/jpeg;base64,QUJD"/><rect fill="url(data:image/png;base64,AAA=)"/></svg>"#;
         let cleaned = remove_metadata(svg).unwrap();
         let cleaned_text = std::str::from_utf8(&cleaned).unwrap();
         assert!(cleaned_text.contains("data:image/jpeg"));
@@ -1269,6 +1281,32 @@ mod tests {
                 entry.category == LIMITED_VERIFICATION_CATEGORY
                     && entry.name == "Embedded data URI content"
             }));
+    }
+
+    #[test]
+    fn rejects_an_svg_when_an_embedded_scan_exceeds_the_page_limit() {
+        let data = base64_encode(&crate::tiff::tests::labeled_pages(1025));
+        let svg = format!(
+            r#"<svg xmlns="http://www.w3.org/2000/svg"><image href="data:image/tiff;base64,{data}"/></svg>"#
+        );
+        let error = remove_metadata(svg.as_bytes()).unwrap_err();
+        assert!(
+            error.contains("embedded TIFF") && error.contains("1024"),
+            "{error}"
+        );
+    }
+
+    #[test]
+    fn cleans_heic_photos_in_svg_data_uris_like_standalone_files() {
+        let photo = include_bytes!("../tests/fixtures/real-device/apple-imageio-gps.heic");
+        let expected = crate::remove_metadata_bytes(photo).unwrap();
+        let uri = format!("data:image/heic;base64,{}", base64_encode(photo));
+        let svg = format!(r#"<svg><image href="{uri}"/></svg>"#);
+        let cleaned = remove_metadata(svg.as_bytes()).unwrap();
+        assert!(std::str::from_utf8(&cleaned)
+            .unwrap()
+            .contains(&base64_encode(&expected)));
+        assert!(extract_metadata(&cleaned).metadata_found.is_empty());
     }
 
     #[test]

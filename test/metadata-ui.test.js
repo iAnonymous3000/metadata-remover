@@ -1,15 +1,22 @@
 import assert from 'node:assert/strict';
 import { readFile } from 'node:fs/promises';
 import { before, test } from 'node:test';
+import { inflateRawSync } from 'node:zlib';
 
 import {
     applyAnalysisFailure,
     applyProcessFailure,
     applyProcessSuccess,
+    canDownloadFile,
+    canProcessFile,
+    flaggedWorkbook,
     clearFileCollection,
-    removeFileRecord
+    documentChangeLabel,
+    removeFileRecord,
+    requiredDocumentChange,
+    workbookDownloadApproval
 } from '../web/js/file-lifecycle.js';
-import { cleanedFilename, sanitizeZipEntryName, uniqueFilename } from '../web/js/download-names.js';
+import { cleanedFilename, exportName, sanitizeZipEntryName, uniqueFilename } from '../web/js/download-names.js';
 import {
     imageDimensionsFromBytes,
     retainedFileBytesForBudget,
@@ -22,6 +29,11 @@ import {
     resetMetadataModalElement
 } from '../web/js/metadata-modal.js';
 import {
+    calcDownloadNote,
+    calcOpeningNote,
+    printPreviewNote,
+    formulaDownloadWarnings,
+    formulaReview,
     groupMetadataEntriesByCategory,
     metadataSummary
 } from '../web/js/metadata-summary.js';
@@ -44,10 +56,14 @@ import {
     storeFileData
 } from '../web/js/worker-state.js';
 import { createZip } from '../web/js/zip-download.js';
+import { describeOptions, selectRemoval, selectedContent } from '../web/js/content-options.js';
 import initWasm, {
     analyze_file,
     detect_file_type,
     process_file,
+    process_file_with_approval,
+    process_file_with_options,
+    remove_metadata,
     validate_file
 } from '../web/wasm/metadata_remover.js';
 
@@ -59,7 +75,7 @@ before(async () => {
     await initWasm({ module_or_path: wasmBytes });
 });
 
-test('metadataSummary prioritizes specific user-facing metadata', () => {
+test('file rows name the fields without exposing their sensitive values', () => {
     const entries = [
         { category: 'EXIF', name: 'EXIF Data', value: '253 bytes' },
         { category: 'EXIF', name: 'Camera Model', value: 'SampleCam X1' },
@@ -71,12 +87,116 @@ test('metadataSummary prioritizes specific user-facing metadata', () => {
 
     assert.equal(
         metadataSummary(entries),
-        'GPS location: 37.774900, -122.419400 / camera model: SampleCam X1 / timestamp: 2023:12:31 23:59:58 / 2 more'
+        'GPS location / camera model / timestamp / 1 more'
     );
+    assert.equal(metadataSummary([
+        { category: 'Tracked text edits', name: 'Tracked deletions in word/header1.xml', value: 'Reviewer' },
+        { category: 'Embedded image metadata: EXIF', name: 'images/Private.jpg: GPS', value: '37.77' },
+        { category: 'Review data', name: 'Reviewer', value: 'Private name' }
+    ]), 'GPS location / tracked edits / comments/review data');
+    assert.equal(metadataSummary([{ category: 'Attachment', name: 'Private.pdf' }]), 'attachments');
+});
+
+test('Office app properties are distinct from JPEG APP segments', () => {
+    const entries = ['Core properties', 'Application', 'App properties'].map(name => ({
+        category: 'Document properties', name
+    }));
+    assert.equal(metadataSummary(entries), 'document properties');
+    assert.equal(metadataSummary([{ category: 'APP13', name: 'APP13 Segment' }]), 'JPEG app metadata');
+    assert.equal(metadataSummary([{ category: 'Other', name: 'Apple' }]), 'other fields');
+});
+
+test('Excel reference warnings distinguish confirmed links from incomplete checks', () => {
+    const record = (name, category = 'Limited verification') => ({
+        file_type: 'xlsx', metadata_found: [{ category, name, value: 'Private data' }]
+    });
+    const linked = record('Hidden-sheet references');
+    const partial = record('Formula check incomplete');
+    const plain = record('Hidden worksheets');
+    assert.equal(formulaReview(linked), linked.metadata_found[0]);
+    assert.equal(formulaReview(partial), partial.metadata_found[0]);
+    assert.equal(formulaReview(plain), undefined);
+    assert.equal(formulaReview({ file_type: 'xlsx' }), undefined);
+    assert.equal(formulaReview(record('Hidden-sheet references', 'Document properties')), undefined);
+    assert.equal(formulaReview({ ...linked, file_type: 'ods' }), undefined);
+    assert.deepEqual(formulaDownloadWarnings([{ originalMetadata: linked, verification: plain }, {}]), []);
+    const notes = formulaDownloadWarnings([linked, plain, partial, linked].map(verification => ({ verification })));
+    assert.equal(notes.length, 3);
+    assert.match(notes[0], /2 workbooks.*hidden sheets/);
+    assert.match(notes[1], /1 workbook.*could not be checked/);
+    assert.match(notes[2], /LibreOffice.*Excel.*hidden data/);
+    assert.doesNotMatch(notes.join(' '), /Private data/);
+});
+
+test('XLSX risk approval is per file and cannot substitute for checking the copy', () => {
+    const requiredChange = 'acknowledgeHiddenSheetRisk';
+    const verification = { file_type: 'xlsx', metadata_found: [
+        { category: 'Limited verification', name: 'Hidden-sheet references', value: 'Review B4' }
+    ] };
+    const first = { type: 'xlsx', requiredChange, metadata: verification, status: 'pending' };
+    const second = { ...first };
+    assert.equal(requiredDocumentChange({ metadata: verification }), requiredChange);
+    assert.equal(requiredDocumentChange({ metadata: verification, requiredChange: 'unknown' }), 'unknown');
+    assert.equal(requiredDocumentChange({ metadata: { file_type: 'xlsx', metadata_found: [] } }), null);
+    assert.match(documentChangeLabel(first), /Recipients can read any hidden sheets/);
+    assert.equal(canProcessFile(first), false);
+    first.approvedChange = requiredChange;
+    assert.equal(canProcessFile(first), true);
+    assert.equal(canProcessFile(second), false);
+    assert.equal(canProcessFile({ ...first, type: 'ods' }), false);
+    assert.equal(canProcessFile({ ...first, approvedChange: 'removeHiddenSheets' }), false);
+    const deletion = { action: 'removeHiddenSheets', count: 1 };
+    assert.equal(canProcessFile({ ...first, contentOptions: [deletion], removals: [deletion] }), false);
+    const result = { verification, cleanedBuffer: new ArrayBuffer(8) };
+    const ordinary = { ...second, requiredChange: null };
+    for (const file of [second, ordinary]) {
+        assert.throws(() => applyProcessSuccess(file, result, () => false), /No download/);
+        assert.equal(file.cleanedData, undefined);
+    }
+    const missing = { file_type: 'xlsx', metadata_found: [] };
+    assert.throws(() => applyProcessSuccess(first, { ...result, verification: missing }, () => false), /No download/);
+    for (const change of [{ name: 'Formula check incomplete' }, { value: 'Review C7' }]) {
+        const changed = { ...verification, metadata_found: [{ ...verification.metadata_found[0], ...change }] };
+        const file = { ...first };
+        assert.throws(() => applyProcessSuccess(file, { ...result, verification: changed }, () => false), /No download/);
+        assert.equal(file.cleanedData, undefined);
+    }
+    applyProcessSuccess(first, result, () => false);
+    assert.equal(first.status, 'warning');
+    assert.equal(first.cleanedData.byteLength, 8);
+});
+
+test('inactive references still require a matching re-scan and a download warning', () => {
+    const note = { category: 'Limited verification', name: 'Inactive hidden-sheet reference', value: 'Check B4' };
+    const record = (...entries) => ({ file_type: 'xlsx', metadata_found: entries });
+    const metadata = record(note);
+    const action = 'acknowledgeHiddenSheetRisk';
+    const file = { type: 'xlsx', status: 'pending', metadata, requiredChange: requiredDocumentChange({ metadata }) };
+    assert.equal(file.requiredChange, null);
+    assert.equal(documentChangeLabel(file), '');
+    assert.equal(canProcessFile(file), true);
+    const result = { cleanedBuffer: new ArrayBuffer(5), verification: metadata };
+    const active = { ...note, name: 'Hidden-sheet references' };
+    const unknown = { ...note, name: 'Formula check incomplete' };
+    for (const mixed of [record(note, active), record(unknown, note)]) {
+        assert.equal(requiredDocumentChange({ metadata: mixed }), action);
+    }
+    for (const verification of [record(), record({ ...note, value: 'Check C4' }), record(active), record(unknown)]) {
+        assert.throws(() => applyProcessSuccess(file, { ...result, verification }, () => false), /No download/);
+        assert.equal(file.cleanedData, undefined);
+    }
+    assert.throws(() => applyProcessSuccess({ ...file, approvedChange: action }, result, () => false), /No download/);
+    applyProcessSuccess(file, result, () => false);
+    assert.equal(file.status, 'warning');
+    assert.match(formulaDownloadWarnings([file]).join(' '), /Hidden data remains in 1 workbook/);
+    const notes = formulaDownloadWarnings([file, file, { verification: record(note, active) }]).join(' ');
+    assert.match(notes, /Hidden data remains in 2 workbooks/);
+    assert.match(notes, /1 workbook.*reference hidden sheets/);
+    assert.doesNotMatch(notes, /Check B4/);
 });
 
 test('metadataSummary handles clean and generic metadata states', () => {
-    assert.equal(metadataSummary([]), 'No removable metadata');
+    assert.equal(metadataSummary([]), 'No supported fields detected');
     assert.equal(
         metadataSummary([{ category: 'XMP', name: 'XMP Data', value: '12 bytes' }]),
         'XMP data'
@@ -95,6 +215,10 @@ test('metadataSummary handles clean and generic metadata states', () => {
             { category: 'Embedded image metadata: XMP', name: 'OPS/images/cover.jpg: XMP Data', value: '95 bytes' }
         ]),
         'audio tail metadata / embedded image metadata'
+    );
+    assert.equal(
+        metadataSummary([{ category: 'Limited verification', name: 'GeoTIFF location', value: 'Review map data' }]),
+        'limited verification'
     );
     assert.equal(
         metadataSummary([{ category: 'Limited verification', name: 'Embedded package images', value: '1 packaged image preserved' }]),
@@ -192,7 +316,12 @@ test('SVG sanitizer handles unquoted attributes, script boundary payloads, and d
     assert.equal(processed.verification.metadata_found.length, 0);
 
     const dataSvg = asciiBytes('<svg xmlns="http://www.w3.org/2000/svg"><image href="data:image/jpeg;base64,/9j/4AAQSkZJRg==" width="10" height="10"/></svg>');
-    const dataProcessed = process_file(dataSvg);
+    assert.throws(
+        () => process_file(dataSvg),
+        error => error.fileType === 'svg' && error.error.includes('embedded JPEG')
+    );
+    const opaqueSvg = asciiBytes('<svg xmlns="http://www.w3.org/2000/svg"><image href="data:image/jpeg;base64,QUJD" width="10" height="10"/></svg>');
+    const dataProcessed = process_file(opaqueSvg);
     assert.ok(dataProcessed.verification.metadata_found.some((entry) => (
         entry.category === 'Limited verification'
         && entry.name === 'Embedded data URI content'
@@ -221,6 +350,563 @@ test('MP3, PDF, and DOCX clean through the real WASM process and verification pa
     const cleanDocx = process_file(docx);
     assert.equal(cleanDocx.verification.metadata_found.length, 0);
     assert.equal(containsAscii(cleanDocx.cleaned, 'Secret Author'), false);
+});
+
+test('WASM requires the exact approval for each content change even without UI checks', () => {
+    const pdf = makePdfWithInfo({ attachment: true });
+    const docx = makeDocxWithCoreProperties('<w:del w:author="Alice"><w:r><w:delText>Gone</w:delText></w:r></w:del>');
+    for (const [data, required, wrong] of [
+        [pdf, 'removePdfAttachments', 'acceptWordRevisions'],
+        [docx, 'acceptWordRevisions', 'removePdfAttachments']
+    ]) {
+        assert.equal(analyze_file(data).requiredChange, required);
+        assert.throws(() => process_file(data), e => /requires approval/.test(e.error));
+        assert.throws(() => remove_metadata(data), e => /requires approval/.test(String(e)));
+        assert.throws(() => process_file_with_approval(data, wrong), e => /requires approval/.test(e.error));
+        const copy = process_file_with_approval(data, required);
+        assert.equal(analyze_file(copy.cleaned).requiredChange, undefined);
+        assert.deepEqual(process_file(copy.cleaned).cleaned, copy.cleaned);
+        assert.equal(containsAscii(copy.cleaned, 'Gone'), false);
+        assert.equal(containsAscii(copy.cleaned, 'receipt.txt'), false);
+    }
+});
+
+test('XLSX print review follows the source, including a saved zero after a text formula', () => {
+    const observer = '<row r="15" ht="23" customHeight="1"><c r="D15"><f>2+3</f><v>0</v></c></row>';
+    const input = makeWorkbook('Data!A1', { text: 'Private label', mode: 'auto', observer });
+    const scan = analyze_file(input);
+    assert.equal(scan.requiredChange, 'acknowledgeHiddenSheetRisk');
+    assert.equal(scan.calcOnOpen, 'text');
+    assert.equal(scan.calcAlsoZero, true);
+    assert.equal(scan.calcLayout, 'rowHeights');
+    assert.equal(scan.calcTextCell, undefined);
+    const file = { ...scan, type: scan.fileType };
+    assert.match(calcOpeningNote(file), /saved text and zeros.*even if both previews match/);
+    assert.doesNotMatch(calcOpeningNote(file), /D15|B4|select|Private label/);
+    assert.match(printPreviewNote(file), /row heights and page breaks.*Calc.*print previews/);
+    assert.throws(() => process_file(input), e => /requires approval/.test(e.error));
+    const out = process_file_with_approval(input, scan.requiredChange);
+    file.verification = out.verification;
+    const part = 'xl/worksheets/one.xml';
+    assert.equal(zipText(out.cleaned, part), zipText(input, part));
+    assert.doesNotMatch(zipText(out.cleaned, 'xl/workbook.xml'), /Microsoft|Private label/);
+    const after = analyze_file(out.cleaned);
+    assert.equal(after.requiredChange, scan.requiredChange);
+    assert.equal(after.calcLayout, undefined);
+    assert.equal(after.calcAlsoZero, undefined);
+    assert.match(printPreviewNote(file), /print previews/);
+    assert.match(calcOpeningNote(file), /saved text and zeros/);
+});
+
+test('a print notice is advisory and describes charts and layout without echoing workbook content', () => {
+    const observer = '<row r="15" ht="26" customHeight="true"><c r="D15"><v>34</v></c></row>';
+    const input = makeWorkbook('0', { singleSheet: true, mode: 'auto', observer });
+    const scan = analyze_file(input);
+    assert.equal(scan.calcLayout, 'rowHeights');
+    assert.equal(scan.calcOnOpen, undefined);
+    assert.equal(scan.requiredChange, undefined);
+    const { cleaned, verification } = process_file(input);
+    const file = { ...scan, type: 'xlsx', verification };
+    assert.equal(calcDownloadNote([file]), '');
+    assert.deepEqual(formulaDownloadWarnings([file]), []);
+    assert.deepEqual(process_file(cleaned).cleaned, cleaned);
+    const wellFormed = printPreviewNote({ ...file, chartMayChange: true });
+    assert.match(wellFormed, /row heights.*chart colors or labels.*hidden rows or columns.*blank.*data remains/);
+    assert.equal(wellFormed.match(/print previews/g).length, 1);
+    assert.equal(printPreviewNote({ ...file, type: 'ods' }), '');
+    assert.equal(printPreviewNote({ type: 'xlsx', chartMayChange: 'Private', calcLayout: 1 }), '');
+    assert.equal(printPreviewNote({ ...file, calcLayout: false }), '');
+    for (const application of ['LibreOffice', 'Private application']) {
+        const other = makeWorkbook('0', { singleSheet: true, mode: 'auto', observer, application });
+        assert.equal(analyze_file(other).calcLayout, undefined);
+    }
+});
+
+test('chart risks require approval on the original and the copy, even with every sheet visible', () => {
+    const observer = '<row r="5" hidden="1"><c r="B5" t="inlineStr"><is><t>Private label</t></is></c></row>';
+    const make = chartSource => makeWorkbook('2+3', { chartSource, observer, singleSheet: true, details: true });
+    const clear = make('Summary!B2');
+    assert.equal(analyze_file(clear).requiredChange, undefined);
+    assert.equal(flaggedWorkbook(process_file(clear)), false);
+    const action = 'acknowledgeHiddenSheetRisk';
+    const version = { action: 'removeWorkbookVersion', count: 1 };
+    const checked = [];
+    for (const reference of ['Summary!$B$5', 'UnresolvedName']) {
+        const input = make(reference);
+        const bytes = input.slice();
+        const scan = analyze_file(input);
+        const warning = formulaReview(scan.metadata);
+        assert.equal(warning.name, 'Chart data needs review');
+        assert.match(warning.value, reference.includes('!') ? /hidden rows or columns/ : /could not be checked/);
+        assert.doesNotMatch(JSON.stringify(warning), /Summary|B5|Private|Unresolved/);
+        assert.equal(scan.requiredChange, action);
+        assert.equal(requiredDocumentChange({ metadata: scan.metadata }), action);
+        const file = { ...scan, type: 'xlsx', status: 'pending', originalMetadata: scan.metadata,
+            contentOptions: describeOptions('xlsx', scan.contentOptions), approvedChange: null, removals: [] };
+        assert.match(documentChangeLabel(file), /Allow this copy.*Chart labels/);
+        const advice = printPreviewNote({ ...file, chartMayChange: true });
+        assert.match(advice, /change color or appear blank.*print previews/);
+        assert.doesNotMatch(advice, /hidden rows|Private|Summary/);
+        selectRemoval(file, version.action, true);
+        assert.equal(canProcessFile(file), false);
+        const refused = e => /requires approval/.test(e.error);
+        assert.throws(() => process_file(input), refused);
+        assert.throws(() => process_file_with_options(input, '', [version]), refused);
+        file.approvedChange = action;
+        assert.equal(canProcessFile(file), true);
+        const { cleaned, verification, appliedRemovals } = process_file_with_options(input, action, [version]);
+        assert.deepEqual(input, bytes);
+        assert.deepEqual(formulaReview(verification), warning);
+        assert.throws(() => process_file(cleaned), refused);
+        assert.deepEqual(process_file_with_approval(cleaned, action).cleaned, cleaned);
+        for (const part of ['xl/worksheets/one.xml', 'xl/charts/c.xml']) {
+            assert.equal(zipText(cleaned, part), zipText(input, part));
+        }
+        assert.equal(zipText(cleaned, 'docProps/app.xml'), undefined);
+        assert.doesNotMatch(zipText(cleaned, 'xl/workbook.xml'), /PrivateBuild/);
+        applyProcessSuccess(file, { cleanedBuffer: cleaned.buffer, verification, appliedRemovals }, () => false);
+        assert.ok(flaggedWorkbook(file) && canDownloadFile(file));
+        file.approvedChange = null;
+        assert.equal(workbookDownloadApproval(file), 'held');
+        assert.equal(canDownloadFile(file), false);
+        file.approvedChange = action;
+        assert.equal(canDownloadFile(file), true);
+        assert.equal(canDownloadFile({ ...file, verification: process_file(clear).verification }), false);
+        checked.push(file);
+    }
+    const notes = formulaDownloadWarnings(checked).join(' ');
+    assert.match(notes, /Charts in 2 workbooks.*hidden names or values.*printed pages/);
+    assert.doesNotMatch(notes, /Summary|B5|Private|Unresolved/);
+});
+
+test('a chart warning takes priority over an inactive IF and coexists with other held files', () => {
+    const observer = '<row r="5" hidden="true"><c r="B5"><v>91</v></c></row>';
+    const input = makeWorkbook('IF(1=2,Data!B1,0)', { observer, chartSource: 'Summary!B5' });
+    const { metadata, requiredChange } = analyze_file(input);
+    assert.ok(metadata.metadata_found.some(e => e.name === 'Inactive hidden-sheet reference'));
+    assert.equal(formulaReview(metadata).name, 'Chart data needs review');
+    assert.equal(requiredChange, 'acknowledgeHiddenSheetRisk');
+    const copy = process_file_with_approval(input, requiredChange);
+    const other = process_file_with_approval(makeWorkbook('Data!B1'), requiredChange);
+    const notes = formulaDownloadWarnings([copy, other]).join(' ');
+    assert.match(notes, /Charts in 1 workbook /);
+    assert.match(notes, /1 workbook reference hidden sheets/);
+    assert.throws(() => process_file_with_options(input, requiredChange, [{ action: 'removeHiddenSheets', count: 1 }]));
+});
+
+test('a bounded row check warns without claiming a shift or adding a hold', () => {
+    const observer = '<row r="5" ht="34" customHeight="1"><c r="A5"><v>34</v></c></row>' + '<row/>'.repeat(100_001);
+    const input = makeWorkbook('0', { singleSheet: true, mode: 'auto', observer });
+    const scan = analyze_file(input);
+    assert.equal(scan.calcLayout, 'incomplete');
+    assert.equal(scan.requiredChange, undefined);
+    assert.match(printPreviewNote({ ...scan, type: 'xlsx' }), /could not be checked.*page breaks.*Calc/i);
+    assert.equal(printPreviewNote({ type: 'xlsx', calcLayout: 'Private application' }), '');
+    const out = process_file(input);
+    const part = 'xl/worksheets/one.xml';
+    assert.equal(zipText(out.cleaned, part), zipText(input, part));
+    assert.equal(analyze_file(out.cleaned).calcLayout, undefined);
+});
+
+test('Calc opening notices survive processing without changing approval, verification or the saved cells', () => {
+    const action = 'acknowledgeHiddenSheetRisk';
+    const reviewed = [];
+    for (const [expr, settings, reason, message, required] of [
+        ['A1+1', { mode: 'auto' }, 'zero', /application name from document properties.*saved zeros/, undefined],
+        ['Data!A1', { mode: 'auto', text: 'Sensitive display' }, 'text', /saved text/, action],
+        ['Data!A1', { missing: true }, 'manual', /manual mode/, action]
+    ]) {
+        const input = makeWorkbook(expr, { ...settings, application: 'Microsoft Excel / Private Editor' });
+        const scan = analyze_file(input);
+        assert.equal(scan.calcOnOpen, reason);
+        assert.equal(scan.requiredChange, required);
+        const file = { ...scan, type: scan.fileType, status: 'pending' };
+        assert.equal(canProcessFile(file), !required);
+        assert.match(calcOpeningNote(file), message);
+        assert.equal(calcDownloadNote([file]), '');
+        if (required) {
+            assert.throws(() => process_file(input), e => /requires approval/.test(e.error));
+            file.approvedChange = action;
+        }
+        const { cleaned, verification } = required ? process_file_with_approval(input, action) : process_file(input);
+        applyProcessSuccess(file, { cleanedBuffer: cleaned.buffer, verification }, () => false);
+        assert.equal(analyze_file(cleaned).calcOnOpen, undefined);
+        assert.equal(analyze_file(cleaned).requiredChange, required);
+        assert.deepEqual(verification, analyze_file(cleaned).metadata);
+        assert.equal(zipText(cleaned, 'docProps/app.xml'), undefined);
+        for (const part of ['xl/workbook.xml', 'xl/worksheets/one.xml', 'xl/worksheets/two.xml']) {
+            assert.equal(zipText(cleaned, part), zipText(input, part));
+        }
+        assert.match(calcOpeningNote(file), message);
+        assert.doesNotMatch(calcOpeningNote(file), /Sensitive|Editor|Data!|Hidden example/);
+        assert.match(calcDownloadNote([file]), /1 workbook on first open/);
+        reviewed.push(file);
+    }
+    assert.match(calcDownloadNote(reviewed), /3 workbooks on first open/);
+    assert.doesNotMatch(calcDownloadNote(reviewed), /Sensitive|Editor|Data!|Hidden example/);
+    for (const invalid of [{ type: 'pdf' }, { calcOnOpen: 'untrusted' }, { calcOnOpen: undefined }]) {
+        const file = { ...reviewed[0], ...invalid };
+        assert.equal(calcOpeningNote(file), '');
+        assert.equal(calcDownloadNote([file]), '');
+    }
+});
+
+test('a displayed zero from a blank keeps the hidden-sheet hold and explains the calculation risk', () => {
+    const action = 'acknowledgeHiddenSheetRisk';
+    const copies = [];
+    for (const mode of ['auto', 'manual']) {
+        const input = makeWorkbook("'Data'!$A$1", { mode, blank: true });
+        const scan = analyze_file(input);
+        assert.equal(scan.requiredChange, action);
+        assert.equal(scan.calcOnOpen, mode === 'auto' ? 'blank' : 'manualBlank');
+        assert.throws(() => process_file(input), e => /requires approval/.test(e.error));
+        const file = { ...scan, type: 'xlsx' };
+        const note = calcOpeningNote(file);
+        assert.match(note, /empty cell.*0 in both files/);
+        assert.match(note, /ISNUMBER/);
+        assert.equal(note.includes('manual mode'), mode === 'manual');
+        assert.doesNotMatch(note, /Microsoft Excel|Data|\$A\$1|Private author/);
+        assert.equal(calcDownloadNote([file]), '');
+        const { cleaned, verification } = process_file_with_approval(input, action);
+        const result = { cleanedBuffer: cleaned.buffer, verification };
+        assert.throws(() => applyProcessSuccess(file, result, () => false), /workbook review/);
+        file.approvedChange = action;
+        applyProcessSuccess(file, result, () => false);
+        assert.equal(calcOpeningNote(file), note);
+        assert.match(calcDownloadNote([file]), /displayed zero/);
+        assert.equal(analyze_file(cleaned).calcOnOpen, undefined);
+        assert.equal(analyze_file(cleaned).requiredChange, action);
+        assert.equal(zipText(cleaned, 'docProps/app.xml'), undefined);
+        assert.equal(zipText(cleaned, 'docProps/core.xml'), undefined);
+        for (const part of ['xl/workbook.xml', 'xl/worksheets/one.xml', 'xl/worksheets/two.xml']) {
+            assert.equal(zipText(cleaned, part), zipText(input, part));
+        }
+        copies.push(file);
+    }
+    assert.match(calcDownloadNote(copies), /2 workbooks.*displayed zero/);
+    const pending = analyze_file(makeWorkbook('Data!A1', { blank: true, missing: true }));
+    assert.equal(pending.calcOnOpen, 'manual');
+    assert.match(calcOpeningNote({ ...pending, type: 'xlsx' }), /temporary/);
+    assert.equal(analyze_file(makeWorkbook('SUM(Data!A1)', { blank: true })).calcOnOpen, undefined);
+});
+
+test('manual text gives a selected-cell check only for a matching result in a simple workbook', () => {
+    for (const [expression, saved] of [['$B$2', 'Visible text'], ['IF(2=2,"STABLE",$B$1)', 'STABLE']]) {
+        const input = makeWorkbook(expression, { text: saved, singleSheet: true });
+        const scan = analyze_file(input);
+        assert.equal(scan.calcOnOpen, 'manual');
+        assert.equal(scan.calcTextCell, 'B4');
+        assert.equal(scan.requiredChange, undefined);
+        const file = { ...scan, type: 'xlsx' };
+        const note = calcOpeningNote(file);
+        assert.match(note, /manual mode.*choosing No.*0 instead of saved text/);
+        assert.match(note, /select B4 and choose Data → Calculate → Recalculate/);
+        assert.doesNotMatch(note, /Visible text|STABLE|Private author|Microsoft Excel|Summary|\$B\$|IF\(/);
+        const { cleaned, verification } = process_file(input);
+        applyProcessSuccess(file, { cleanedBuffer: cleaned.buffer, verification }, () => false);
+        assert.equal(calcOpeningNote(file), note);
+        assert.doesNotMatch(calcDownloadNote([file]), /B4|STABLE|Visible text/);
+        const next = analyze_file(cleaned);
+        assert.equal(next.calcOnOpen, undefined);
+        assert.equal(next.calcTextCell, undefined);
+        assert.equal(zipText(cleaned, 'docProps/app.xml'), undefined);
+        assert.equal(zipText(cleaned, 'docProps/core.xml'), undefined);
+        for (const part of ['xl/workbook.xml', 'xl/worksheets/one.xml']) {
+            assert.equal(zipText(input, part), zipText(cleaned, part));
+        }
+        const stale = analyze_file(makeWorkbook(expression, { text: 'OLDER', singleSheet: true }));
+        assert.equal(stale.calcOnOpen, 'manual');
+        assert.equal(stale.calcTextCell, undefined);
+    }
+});
+
+test('no cell instruction leaks into a hidden-sheet review, general notice or malformed address', () => {
+    const scan = analyze_file(makeWorkbook('Data!A1', { text: 'Hidden example' }));
+    assert.equal(scan.requiredChange, 'acknowledgeHiddenSheetRisk');
+    assert.equal(scan.calcTextCell, undefined);
+    const file = { type: 'xlsx', calcOnOpen: 'manual', calcTextCell: 'XFD1048576' };
+    assert.match(calcOpeningNote(file), /select XFD1048576/);
+    for (const override of [
+        { metadata: scan.metadata }, { verification: scan.metadata }, { requiredChange: scan.requiredChange },
+        { calcOnOpen: 'zero' }, { type: 'pdf' },
+        ...['XFE1', 'AAA1048577', 'ZZZ2', 'a2', 'A0', 'A01', 'B4!', 'A1\nPrivate', 'Data!A1', ['B4']].map(calcTextCell => ({ calcTextCell }))
+    ]) assert.doesNotMatch(calcOpeningNote({ ...file, ...override }), /select |Private|Data!/);
+});
+
+test('a missing or unrelated producer, fixed zero or automatic text literal needs no opening notice', () => {
+    for (const data of [
+        makeWorkbook('A1+1', { application: 'Example Writer' }),
+        makeWorkbook('A1+1', { linked: false }),
+        makeWorkbook('IF(1=2,Data!A1,0)'),
+        makeWorkbook('"constant"', { mode: 'auto', text: 'constant' }),
+        makeDocxWithCoreProperties()
+    ]) assert.equal(analyze_file(data).calcOnOpen, undefined);
+});
+
+test('matching text stays under hidden-sheet review and manual results retain the opening notice', () => {
+    const action = 'acknowledgeHiddenSheetRisk';
+    const text = 'Hidden example';
+    for (const mode of ['auto', 'manual']) {
+        const input = makeWorkbook('Data!A1', { mode, text });
+        const scan = analyze_file(input);
+        assert.equal(scan.requiredChange, action);
+        assert.equal(scan.calcOnOpen, mode === 'manual' ? 'manual' : undefined);
+        assert.throws(() => process_file(input), e => /requires approval/.test(e.error));
+        const { cleaned, verification } = process_file_with_approval(input, action);
+        const file = { ...scan, type: 'xlsx', approvedChange: action };
+        applyProcessSuccess(file, { cleanedBuffer: cleaned.buffer, verification }, () => false);
+        assert.equal(analyze_file(cleaned).requiredChange, action);
+        assert.equal(analyze_file(cleaned).calcOnOpen, undefined);
+        if (mode === 'manual') {
+            assert.match(calcOpeningNote(file), /zero in place of saved text/);
+            assert.match(calcDownloadNote([file]), /1 workbook on first open/);
+        } else {
+            assert.equal(calcOpeningNote(file), '');
+            assert.equal(calcDownloadNote([file]), '');
+        }
+        assert.doesNotMatch(calcOpeningNote(file), /Hidden example|Data!A1/);
+    }
+    assert.equal(analyze_file(makeWorkbook('"constant"', { text: 'constant' })).calcOnOpen, 'manual');
+});
+
+test('WASM preserves Calc address syntax without copying application properties or changing the result cache', () => {
+    const names = '<definedNames><definedName name="Local" localSheetId="0">Summary!$A$1</definedName></definedNames>';
+    for (const expression of ['INDIRECT("Summary.A1")', 'INDIRECT("Summary.Local")',
+        'SUM(INDIRECT("Summary.B5:B5"))', 'SUM(INDIRECT("Summary.B5"))']) {
+        const input = makeWorkbook(expression, { names });
+        const copy = process_file(input);
+        assert.equal(analyze_file(input).requiredChange, undefined);
+        assert.equal(analyze_file(copy.cleaned).requiredChange, undefined);
+        assert.equal(zipText(copy.cleaned, 'docProps/app.xml'), undefined);
+        assert.equal(zipText(copy.cleaned, 'docProps/core.xml'), undefined);
+        assert.equal(zipText(copy.cleaned, 'xl/worksheets/one.xml'), zipText(input, 'xl/worksheets/one.xml'));
+        const book = zipText(copy.cleaned, 'xl/workbook.xml');
+        assert.match(book, /<loext:extCalcPr stringRefSyntax="ExcelA1"\/>/);
+        assert.equal(book.replace(/<extLst>.*<\/extLst>/, ''), zipText(input, 'xl/workbook.xml'));
+        assert.deepEqual(process_file(copy.cleaned).cleaned, copy.cleaned);
+        const other = makeWorkbook(expression, { names, application: 'Microsoft Excel Compatible / Example Editor 3' });
+        assert.deepEqual(process_file(other).cleaned, copy.cleaned);
+    }
+    for (const input of [makeWorkbook('"INDIRECT(""Summary.A1"")"'), makeWorkbook('1+1'),
+        makeWorkbook('INDIRECT("Summary.A1")', { application: 'Other writer' }),
+        makeWorkbook('INDIRECT("Summary.A1")', { linked: false })]) {
+        assert.equal(zipText(process_file(input).cleaned, 'xl/workbook.xml'), zipText(input, 'xl/workbook.xml'));
+    }
+});
+
+test('WASM holds linked and unchecked XLSX copies, keeps formulas and strips the producer', () => {
+    const action = 'acknowledgeHiddenSheetRisk';
+    const requiresApproval = e => /requires approval/.test(e.error ?? String(e));
+    for (const expression of ['Data!A1', 'INDIRECT(A1)', 'IFERROR(INDIRECT("Data.A1"),"PUBLIC")',
+        'IF(1=1,Data!A1,0)', 'IF(1=2,Data!A1,7)', 'IF(Data!A1="","","PUBLIC")']) {
+        const data = makeWorkbook(expression);
+        const saved = data.slice();
+        assert.equal(analyze_file(data).requiredChange, action);
+        assert.throws(() => process_file(data), requiresApproval);
+        assert.throws(() => remove_metadata(data), requiresApproval);
+        assert.throws(() => process_file_with_approval(data, 'removeHiddenSheets'), requiresApproval);
+        assert.throws(() => process_file_with_options(data, '', []), requiresApproval);
+        const deletion = [{ action: 'removeHiddenSheets', count: 1 }];
+        assert.throws(() => process_file_with_options(data, '', deletion));
+        assert.throws(() => process_file_with_options(data, action, deletion));
+        const copy = process_file_with_approval(data, action);
+        assert.deepEqual(data, saved);
+        assert.equal(containsAscii(copy.cleaned, 'Microsoft Excel'), false);
+        assert.equal(containsAscii(copy.cleaned, 'Private author'), false);
+        assert.equal(containsAscii(copy.cleaned, '<f>' + expression + '</f><v>0</v>'), true);
+        assert.equal(containsAscii(copy.cleaned, 'Hidden example'), true);
+        const book = zipText(copy.cleaned, 'xl/workbook.xml');
+        assert.ok(book.includes('state="veryHidden"'));
+        assert.ok(book.includes('<calcPr calcMode="manual"/>'));
+        assert.equal(book.includes('stringRefSyntax="ExcelA1"'), expression.includes('INDIRECT'));
+        assert.ok(formulaReview(copy.verification));
+        assert.equal(analyze_file(copy.cleaned).requiredChange, action);
+        assert.throws(() => process_file(copy.cleaned), requiresApproval);
+        assert.deepEqual(process_file_with_options(copy.cleaned, action, []).cleaned, copy.cleaned);
+    }
+    const local = makeWorkbook('A1+1');
+    assert.equal(analyze_file(local).requiredChange, undefined);
+    assert.equal(formulaReview(process_file(local).verification), undefined);
+});
+
+test('a visible formula can trigger a hidden value downstream without changing the workbook', () => {
+    const action = 'acknowledgeHiddenSheetRisk';
+    const observer = '<row r="5"><c r="B5"><f>IF(ISTEXT(B4),Data!B1,0)</f><v>0</v></c></row>';
+    for (const formula of ['B2', 'IF(2=2,"STABLE",$B$1)']) {
+        const data = makeWorkbook(formula, { text: 'STABLE', observer });
+        const scan = analyze_file(data);
+        const warning = formulaReview(scan.metadata);
+        assert.equal(warning.name, 'Hidden-sheet references');
+        assert.match(warning.value, /B5 on visible sheet 1.*Recalculating B4 can update B5/);
+        assert.doesNotMatch(warning.value, /STABLE|ISTEXT|Data|91|B1|B2|Summary/);
+        assert.equal(scan.requiredChange, action);
+        assert.equal(scan.calcTextCell, undefined);
+        assert.ok(scan.contentOptions.find(s => s.action === 'removeHiddenSheets').blocked);
+        const file = { ...scan, status: 'pending', type: 'xlsx', originalMetadata: scan.metadata };
+        assert.doesNotMatch(calcOpeningNote(file), /select|choose|B4|B5/);
+        assert.equal(canProcessFile(file), false);
+        for (const attempt of [
+            () => remove_metadata(data),
+            () => process_file(data),
+            () => process_file_with_approval(data, 'removeHiddenSheets'),
+            () => process_file_with_options(data, '', []),
+            () => process_file_with_options(data, action, [{ action: 'removeHiddenSheets', count: 1 }])
+        ]) assert.throws(attempt);
+        const { cleaned, verification } = process_file_with_approval(data, action);
+        assert.deepEqual(formulaReview(verification), warning);
+        assert.equal(analyze_file(cleaned).requiredChange, action);
+        assert.throws(() => process_file(cleaned), e => /requires approval/.test(e.error));
+        for (const part of ['xl/worksheets/one.xml', 'xl/worksheets/two.xml', 'xl/workbook.xml']) {
+            assert.equal(zipText(cleaned, part), zipText(data, part));
+        }
+        assert.equal(zipText(cleaned, 'docProps/app.xml'), undefined);
+        assert.equal(zipText(cleaned, 'docProps/core.xml'), undefined);
+        assert.match(zipText(cleaned, 'xl/worksheets/two.xml'), /<v>91<\/v>/);
+        file.approvedChange = action;
+        const result = { cleanedBuffer: cleaned.buffer, verification };
+        applyProcessSuccess(file, result, () => false);
+        assert.ok(canDownloadFile(file));
+        assert.ok(flaggedWorkbook(file));
+        const prompt = formulaDownloadWarnings([file]).join(' ');
+        assert.match(prompt, /Recalculating one cell can update others/);
+        assert.doesNotMatch(prompt, /B4|B5|STABLE|ISTEXT|Data!|91/);
+        const changed = { ...warning, value: warning.value.replace('B4', 'C4') };
+        const inconsistent = { ...verification, metadata_found: [changed] };
+        for (const stale of [
+            { verification: inconsistent }, { originalMetadata: inconsistent }, { verification: null },
+            { originalMetadata: null }, { approvedChange: null }, { requiredChange: null },
+            { approvedChange: 'acceptWordRevisions' }, { cleanedData: null }, { type: 'ods' }
+        ]) assert.equal(canDownloadFile({ ...file, ...stale }), false);
+    }
+});
+
+test('matching text never releases a hidden value, an empty-text test or its dependents', () => {
+    const action = 'acknowledgeHiddenSheetRisk';
+    const peer = '<row r="5"><c r="C5"><f>ISNUMBER(B4)</f><v>0</v></c></row>';
+    for (const [formula, text, warning, matches] of [
+        ['Data!A1', 'Hidden example', /display a hidden cell’s value/, true],
+        ["'Data'!$A$1", '0', /display a hidden cell’s value/, false],
+        ['IF(Data!A1="","","Private label")', 'Private label', /a label to reveal whether a hidden cell equals empty text/, true],
+        ['IF(Data!A1&lt;&gt;"","Private label","")', 'Private label', /a label to reveal whether a hidden cell equals empty text/, false]
+    ]) {
+        for (const observer of ['', peer]) {
+            const input = makeWorkbook(formula, { mode: 'auto', text, observer, blank: text === '0' });
+            const before = input.slice();
+            const scan = analyze_file(input);
+            assert.equal(scan.requiredChange, action);
+            // First-open advice and permission to share answer different questions.
+            const opening = observer || !matches ? 'text' : undefined;
+            assert.equal(scan.calcOnOpen, opening, formula);
+            assert.equal(scan.calcTextCell, undefined);
+            const note = formulaReview(scan.metadata);
+            assert.equal(note.name, 'Hidden-sheet references');
+            assert.match(note.value, /B4 on visible sheet 1/);
+            assert.match(note.value, warning);
+            assert.equal(note.value.includes('C5 refers to this result'), Boolean(observer));
+            assert.doesNotMatch(note.value, /Private label|Hidden example|Data!|A1|ISNUMBER|Microsoft/);
+            const file = { ...scan, type: 'xlsx', status: 'pending', originalMetadata: scan.metadata };
+            assert.equal(canProcessFile(file), false);
+            if (opening) assert.match(calcOpeningNote(file), /both previews match/);
+            else assert.equal(calcOpeningNote(file), '');
+            assert.throws(() => process_file(input), e => /requires approval/.test(e.error));
+            const { cleaned, verification } = process_file_with_approval(input, action);
+            assert.deepEqual(input, before);
+            assert.deepEqual(formulaReview(verification), note);
+            for (const part of ['xl/worksheets/one.xml', 'xl/worksheets/two.xml', 'xl/workbook.xml']) {
+                assert.equal(zipText(cleaned, part), zipText(input, part));
+            }
+            for (const part of ['docProps/core.xml', 'docProps/app.xml']) assert.equal(zipText(cleaned, part), undefined);
+            assert.throws(() => process_file(cleaned), e => /requires approval/.test(e.error));
+        }
+    }
+});
+
+test('a download grant can be withdrawn and restored only for the verified workbook', () => {
+    const copies = [];
+    for (const expression of ['Data!A1', 'INDIRECT(A2)']) {
+        const input = makeWorkbook(expression, { mode: 'auto', text: 'Private label' });
+        const scan = analyze_file(input);
+        const file = { ...scan, type: 'xlsx', status: 'pending', originalMetadata: scan.metadata };
+        assert.equal(workbookDownloadApproval(file), null);
+        file.approvedChange = file.requiredChange;
+        assert.equal(workbookDownloadApproval(file), null);
+        const { cleaned, verification } = process_file_with_approval(input, file.approvedChange);
+        applyProcessSuccess(file, { cleanedBuffer: cleaned.buffer, verification }, () => false);
+        assert.equal(workbookDownloadApproval(file), 'allowed');
+        assert.equal(canDownloadFile(file), true);
+        for (const status of ['pending', 'processing', 'done', 'error']) {
+            assert.equal(workbookDownloadApproval({ ...file, status }), null);
+            assert.equal(canDownloadFile({ ...file, status }), false);
+        }
+        const bytes = file.cleanedData.slice();
+        file.approvedChange = null;
+        assert.equal(workbookDownloadApproval(file), 'held');
+        assert.equal(canDownloadFile(file), false);
+        assert.equal(canProcessFile(file), false);
+        assert.equal(flaggedWorkbook(file), true);
+        const inconsistent = { ...verification, metadata_found: [{ ...formulaReview(verification), value: 'different' }] };
+        for (const invalid of [
+            { originalMetadata: null }, { verification: null }, { type: 'ods' },
+            { originalMetadata: inconsistent }, { verification: inconsistent }, { cleanedData: new Uint8Array() },
+            { approvedChange: undefined }, { approvedChange: 'removeHiddenSheets' }, { requiredChange: null }
+        ]) {
+            const stale = { ...file, ...invalid };
+            assert.equal(workbookDownloadApproval(stale), null);
+            assert.equal(canDownloadFile(stale), false);
+        }
+        file.approvedChange = file.requiredChange;
+        assert.equal(workbookDownloadApproval(file), 'allowed');
+        assert.equal(canDownloadFile(file), true);
+        assert.deepEqual(file.cleanedData, bytes);
+        copies.push(file);
+    }
+    copies[0].approvedChange = null;
+    assert.deepEqual(copies.filter(canDownloadFile), [copies[1]]);
+    assert.match(formulaDownloadWarnings(copies).join(' '), /both previews look identical/);
+    assert.doesNotMatch(formulaDownloadWarnings(copies).join(' '), /Data!|Private label|B4|A1/);
+    assert.match(calcDownloadNote(copies), /private data on hold/);
+});
+
+test('the ZIP exclusion follows hidden sheets and incomplete checks in copies, including inactive links', () => {
+    for (const expr of ['IF(1=2,Data!A1,0)', 'A1+1', 'INDIRECT(B1)', 'Data!A1']) {
+        const input = makeWorkbook(expr);
+        const scan = analyze_file(input);
+        const { verification } = process_file_with_approval(input, scan.requiredChange ?? '');
+        assert.ok(flaggedWorkbook({ verification }));
+    }
+    const originalMetadata = analyze_file(makeWorkbook('A1+1')).metadata;
+    const verification = process_file(makeWorkbook('A1+1', { singleSheet: true })).verification;
+    assert.equal(flaggedWorkbook({ originalMetadata, verification }), false);
+    assert.equal(flaggedWorkbook({ verification: { ...originalMetadata, file_type: 'docx' } }), false);
+    assert.equal(flaggedWorkbook({}), false);
+});
+
+test('WASM skips approval only for fixed IF results and keeps the workbook intact', () => {
+    for (const expression of ['IF(1=2,Data!A1,0)', 'IF(9=9,0,Data!$A$1)']) {
+        const bytes = makeWorkbook(expression);
+        const { metadata, requiredChange, contentOptions } = analyze_file(bytes);
+        assert.equal(requiredChange, undefined);
+        assert.equal(requiredDocumentChange({ metadata }), null);
+        assert.ok(contentOptions.find(item => item.action === 'removeHiddenSheets').blocked);
+        const copy = process_file(bytes);
+        assert.deepEqual(remove_metadata(bytes), copy.cleaned);
+        assert.deepEqual(process_file(copy.cleaned).cleaned, copy.cleaned);
+        assert.equal(formulaReview(metadata).name, 'Inactive hidden-sheet reference');
+        assert.deepEqual(formulaReview(metadata), formulaReview(copy.verification));
+        for (const value of ['Private author', 'Microsoft Excel']) assert.equal(containsAscii(copy.cleaned, value), false);
+        for (const value of [expression, 'Hidden example', 'veryHidden', 'calcMode="manual"', '<v>0</v>']) {
+            assert.equal(containsAscii(copy.cleaned, value), true);
+        }
+        const deletion = [{ action: 'removeHiddenSheets', count: 1 }];
+        assert.throws(() => process_file_with_options(bytes, '', deletion));
+    }
+});
+
+test('structural Word changes cannot be accepted as simple text edits', () => {
+    const doc = makeDocxWithCoreProperties('<w:pPr><w:rPr><w:del w:id="6"/></w:rPr></w:pPr>');
+    const explain = e => e.fileType === 'docx' && /Resolve .* in Word/.test(e.error);
+    assert.throws(() => analyze_file(doc), explain);
+    assert.throws(() => process_file_with_approval(doc, 'acceptWordRevisions'), explain);
 });
 
 test('metadata modal renders lifecycle states before empty or cleaned fallbacks', () => {
@@ -252,7 +938,7 @@ test('metadata modal renders lifecycle states before empty or cleaned fallbacks'
         status: 'pending',
         metadata: emptyMetadataForTest('svg')
     }, modalBody, renderers);
-    assert.equal(modalBody.textContent, 'No removable metadata found in this file.');
+    assert.equal(modalBody.textContent, 'No supported fields detected. Other identifying information may remain.');
     assert.deepEqual(calls.splice(0), ['no-metadata']);
 
     renderMetadataModalInto({
@@ -263,6 +949,242 @@ test('metadata modal renders lifecycle states before empty or cleaned fallbacks'
     }, modalBody, renderers);
     assert.equal(modalBody.textContent, 'Cleaned details');
     assert.deepEqual(calls.splice(0), ['cleaned']);
+});
+
+test('document approval is specific to one change on one pending file', () => {
+    const pdf = { type: 'pdf', status: 'pending', requiredChange: 'removePdfAttachments' };
+    const otherPdf = { ...pdf };
+    const doc = { type: 'docx', status: 'pending', requiredChange: 'acceptWordRevisions' };
+    assert.equal(canProcessFile({ status: 'pending' }), true);
+    assert.match(documentChangeLabel(pdf), /attachments/);
+    assert.match(documentChangeLabel(doc), /deletions/);
+    assert.equal(canProcessFile(pdf), false);
+    assert.equal(canProcessFile(doc), false);
+    pdf.approvedChange = doc.requiredChange;
+    assert.equal(canProcessFile(pdf), false);
+    pdf.approvedChange = pdf.requiredChange;
+    assert.equal(canProcessFile(pdf), true);
+    assert.equal(canProcessFile(otherPdf), false);
+    assert.equal(canProcessFile({ ...pdf, type: 'docx' }), false);
+    assert.equal(canProcessFile({ ...pdf, status: 'processing' }), false);
+    assert.equal(canProcessFile({ ...doc, requiredChange: 'other', approvedChange: 'other' }), false);
+    doc.approvedChange = doc.requiredChange;
+    assert.equal(canProcessFile(doc), true);
+    doc.approvedChange = null;
+    assert.equal(canProcessFile(doc), false);
+});
+
+test('OpenDocument reviewer replacement is optional and scoped to the selected file', () => {
+    const choice = 'replaceOdfReviewers';
+    const file = { status: 'pending', type: 'odt', optionalChange: choice };
+    assert.equal(canProcessFile(file), true);
+    assert.match(documentChangeLabel(file), /colors may change/);
+    assert.equal(canProcessFile({ ...file, approvedChange: choice }), true);
+    assert.equal(canProcessFile({ ...file, approvedChange: 'acceptWordRevisions' }), false);
+    assert.equal(documentChangeLabel({ ...file, type: 'pdf' }), '');
+    assert.equal(documentChangeLabel({ ...file, requiredChange: 'acceptWordRevisions' }), '');
+    const xml = `<o:document-content xmlns:o="urn:oasis:names:tc:opendocument:xmlns:office:1.0"
+        xmlns:t="urn:oasis:names:tc:opendocument:xmlns:text:1.0" xmlns:d="http://purl.org/dc/elements/1.1/">
+        <o:body><o:text><t:tracked-changes><t:changed-region xml:id="a"><t:deletion>
+        <o:change-info><d:creator>Private Reviewer</d:creator><d:date>2025-01-01T15:00:00</d:date></o:change-info>
+        <t:p>Prior text</t:p></t:deletion></t:changed-region></t:tracked-changes>
+        <t:p><t:change t:change-id="a"/>Current text</t:p></o:text></o:body></o:document-content>`;
+    const data = storedZip([
+        ['mimetype', asciiBytes('application/vnd.oasis.opendocument.text')],
+        ['content.xml', asciiBytes(xml)]
+    ]);
+    const scan = analyze_file(data);
+    assert.equal(scan.requiredChange, undefined);
+    assert.equal(scan.optionalChange, choice);
+    const accept = { action: 'acceptOdtChanges', count: 1 };
+    assert.deepEqual(scan.contentOptions, [accept]);
+    const accepted = process_file_with_options(data, '', [accept]);
+    assert.deepEqual(accepted.appliedRemovals, [accept]);
+    assert.equal(analyze_file(accepted.cleaned).optionalChange, undefined);
+    assert.equal(analyze_file(accepted.cleaned).contentOptions, undefined);
+    assert.throws(() => process_file_with_options(data, choice, [accept]));
+    const unchanged = process_file(data);
+    assert.equal(analyze_file(unchanged.cleaned).optionalChange, choice);
+    assert.deepEqual(process_file_with_approval(data, 'acceptWordRevisions').cleaned, unchanged.cleaned);
+    const numbered = process_file_with_approval(data, choice);
+    assert.notDeepEqual(numbered.cleaned, unchanged.cleaned);
+    assert.equal(analyze_file(numbered.cleaned).optionalChange, undefined);
+    assert.ok(numbered.verification.metadata_found.some(e => e.name.includes('Tracked changes')));
+    assert.deepEqual(process_file(numbered.cleaned).cleaned, numbered.cleaned);
+    assert.deepEqual(process_file(data).cleaned, unchanged.cleaned);
+});
+
+test('workbook details require their own choices, even when a hidden formula is approved', () => {
+    const action = 'acknowledgeHiddenSheetRisk';
+    const version = { action: 'removeWorkbookVersion', count: 1 };
+    const colors = { action: 'renameColorScheme', count: 1 };
+    const hidden = { action: 'removeHiddenSheets', count: 1 };
+    const choices = [version, colors];
+    const bytes = makeWorkbook('Data!A1', { details: true });
+    const original = bytes.slice();
+    const scan = analyze_file(bytes);
+    assert.equal(scan.requiredChange, action);
+    assert.doesNotMatch(JSON.stringify(scan), /PrivateBuild|PrivatePalette/);
+    const options = describeOptions('xlsx', scan.contentOptions);
+    const file = { type: 'xlsx', status: 'pending', contentOptions: options, removals: [],
+        metadata: scan.metadata, originalMetadata: scan.metadata, requiredChange: requiredDocumentChange(scan), approvedChange: null };
+    assert.equal(options.find(o => o.action === hidden.action).count, 0);
+    assert.match(options.find(o => o.action === colors.action).warning, /menus.*color values/);
+    assert.match(options.find(o => o.action === version.action).warning, /app and build details.*chart labels and colors in Excel.*ordinary cleaning.*print previews/);
+    for (const choice of choices) {
+        assert.throws(() => describeOptions('ods', [choice]));
+        assert.throws(() => describeOptions('xlsx', [{ ...choice, count: 2 }]));
+        selectRemoval(file, choice.action, true);
+        assert.equal(file.approvedChange, null);
+        assert.equal(canProcessFile(file), false);
+        assert.throws(() => process_file_with_options(bytes, '', file.removals), e => /approval/.test(e.error));
+    }
+    file.approvedChange = action;
+    assert.equal(canProcessFile(file), true);
+    assert.deepEqual(file.removals, choices);
+    for (const bad of [[...choices, hidden], [...choices, version], [...choices, colors, version],
+        [{ ...colors, count: 0 }], [{ ...version, count: 2 }], [{ ...version, blocked: true }]]) {
+        assert.equal(canProcessFile({ ...file, removals: bad }), false);
+        assert.throws(() => process_file_with_options(bytes, action, bad));
+    }
+    const standard = process_file_with_approval(bytes, action);
+    const copy = process_file_with_options(bytes, action, choices);
+    assert.deepEqual(copy.appliedRemovals, choices);
+    for (const [part,from,to] of [
+        ['xl/workbook.xml', '<fileVersion appName="PrivateBuild" rupBuild="573"/>', ''],
+        ['xl/theme/theme1.xml', 'PrivatePalette', 'Colors']
+    ]) {
+        const raw = zipText(bytes, part);
+        assert.ok(raw.includes(from));
+        assert.equal(zipText(standard.cleaned, part), raw);
+        assert.equal(zipText(copy.cleaned, part), raw.replace(from, to));
+    }
+    for (const part of ['xl/worksheets/one.xml', 'xl/worksheets/two.xml']) {
+        assert.equal(zipText(copy.cleaned, part), zipText(bytes, part));
+    }
+    assert.equal(analyze_file(copy.cleaned).requiredChange, action);
+    assert.throws(() => process_file(copy.cleaned));
+    assert.throws(() => process_file_with_options(copy.cleaned, action, choices));
+    const result = { ...copy, cleanedBuffer: copy.cleaned.buffer };
+    assert.throws(() => applyProcessSuccess({ ...file }, { ...result, appliedRemovals: [version] }, () => false));
+    applyProcessSuccess(file, result, () => false);
+    assert.equal(workbookDownloadApproval(file), 'allowed');
+    file.approvedChange = null;
+    assert.equal(workbookDownloadApproval(file), 'held');
+    assert.equal(canDownloadFile(file), false);
+    assert.deepEqual(bytes, original);
+});
+
+test('version removal preserves Calc address syntax and does not change manual calculation', () => {
+    const data = makeWorkbook('INDIRECT("Summary.B1")', { details: true, singleSheet: true });
+    const copy = process_file_with_options(data, '', [{ action: 'removeWorkbookVersion', count: 1 }]);
+    const xml = zipText(copy.cleaned, 'xl/workbook.xml');
+    assert.match(xml, /stringRefSyntax="ExcelA1"/);
+    assert.match(xml, /calcMode="manual"/);
+    assert.doesNotMatch(xml, /PrivateBuild|fileVersion/);
+    assert.equal(zipText(copy.cleaned, 'xl/theme/theme1.xml'), zipText(data, 'xl/theme/theme1.xml'));
+    assert.deepEqual(copy.verification.metadata_found.map(item => item.name), ['Color scheme name']);
+    assert.equal(zipText(copy.cleaned, 'docProps/app.xml'), undefined);
+    assert.deepEqual(process_file(copy.cleaned).cleaned, copy.cleaned);
+});
+
+test('destructive actions require a specific, current selection with a visible warning', () => {
+    for (const [type, action, risk] of [
+        ['pptx', 'removeSpeakerNotes', /Presenter text/],
+        ['odp', 'removePictureDescriptions', /Screen reader/],
+        ['xlsx', 'removeHiddenSheets', /Other workbooks/],
+        ['ods', 'removeHiddenSheets', /cells and formatting/],
+        ['pdf', 'removePdfCaptions', /underneath.*does not redact/],
+        ['odt', 'acceptOdtChanges', /Deleted text.*reviewer names and dates/]
+    ]) {
+        const selected = { action, count: 2 };
+        const contentOptions = describeOptions(type, [selected]);
+        assert.match(contentOptions[0].label, /2/);
+        assert.match(contentOptions[0].warning, risk);
+        const file = { type, status: 'pending', contentOptions, removals: [] };
+        const sibling = { ...file };
+        assert.deepEqual(selectedContent(file), []);
+        selectRemoval(file, action, true);
+        assert.deepEqual(selectedContent(file), contentOptions);
+        assert.deepEqual(sibling.removals, []);
+        assert.equal(canProcessFile(file), true);
+        for (const removals of [[selected, selected], [{ action, count: 3 }], [null], [{ ...selected, blocked: true }]]) {
+            assert.equal(canProcessFile({ ...file, removals }), false);
+        }
+        const blocked = describeOptions(type, [{ action, count: 0, blocked: 'Check manually' }]);
+        assert.equal(canProcessFile({ ...file, contentOptions: blocked }), false);
+        selectRemoval(file, action, false);
+        assert.deepEqual(file.removals, []);
+        assert.throws(() => describeOptions('jpeg', [selected]));
+        assert.throws(() => describeOptions(type, [selected, selected]));
+        assert.throws(() => describeOptions(type, [{ ...selected, blocked: 'Check manually' }]));
+        assert.throws(() => describeOptions(type, [{ action, count: 0 }]));
+    }
+    assert.throws(() => describeOptions('pdf', [{ action: 'constructor', count: 1 }]));
+    const action = 'acceptOdtChanges';
+    const file = { type: 'odt', status: 'pending', approvedChange: 'replaceOdfReviewers', removals: [],
+        contentOptions: describeOptions('odt', [{ action, count: 1 }]) };
+    selectRemoval(file, action, true);
+    assert.equal(file.approvedChange, null);
+    assert.equal(canProcessFile({ ...file, approvedChange: 'replaceOdfReviewers' }), false);
+    selectRemoval(file, action, false);
+    assert.equal(file.approvedChange, null);
+});
+
+test('PDF caption removal requires separate attachment consent and rejects stale or malformed requests', () => {
+    const pdf = makePdfWithInfo({ caption: true, attachment: true });
+    const approval = 'removePdfAttachments';
+    const action = 'removePdfCaptions';
+    const item = { action, count: 1 };
+    assert.deepEqual(analyze_file(pdf).contentOptions, [item]);
+    const ordinary = process_file_with_approval(pdf, approval);
+    assert.deepEqual(analyze_file(ordinary.cleaned).contentOptions, [item]);
+    assert.deepEqual(process_file_with_options(pdf, approval, []).cleaned, ordinary.cleaned);
+    assert.throws(() => process_file_with_options(pdf, '', [item]), err => /requires approval/.test(err.error));
+    for (const bad of [
+        null, item, [null], [item, item], [item, item, item], [{ ...item, blocked: false }],
+        [{ action: 'acceptOdtChanges', count: 1 }], [{ action: 'removeAll', count: 1 }],
+        ...[0, 2, -1, 1.1, '1', NaN, Infinity, null, true, 1n].map(count => [{ action, count }])
+    ]) {
+        assert.throws(() => process_file_with_options(pdf, approval, bad), e => e.fileType === 'pdf');
+    }
+    const copy = process_file_with_options(pdf, approval, [item]);
+    assert.deepEqual(copy.appliedRemovals, [item]);
+    assert.equal(analyze_file(copy.cleaned).contentOptions, undefined);
+    assert.equal(analyze_file(copy.cleaned).requiredChange, undefined);
+    assert.throws(() => process_file_with_options(copy.cleaned, '', [item]));
+    assert.throws(() => process_file_with_options(ordinary.cleaned, approval, [item]));
+    assert.deepEqual(process_file(copy.cleaned).cleaned, copy.cleaned);
+});
+
+test('a download requires a matching removal receipt even after a successful re-scan', () => {
+    const item = { action: 'removePdfCaptions', count: 1 };
+    const file = { type: 'pdf', removals: [item] };
+    const result = { verification: emptyMetadataForTest('pdf'), cleanedBuffer: new Uint8Array([1]).buffer };
+    for (const appliedRemovals of [undefined, [], [null], [item, item], [{ ...item, count: 2 }],
+        [{ ...item, action: 'removeSpeakerNotes' }], [{ ...item, blocked: 'error' }]]) {
+        assert.throws(() => applyProcessSuccess(file, { ...result, appliedRemovals }, () => false), /confirm/);
+        assert.equal(file.cleanedData, undefined);
+    }
+    assert.throws(() => applyProcessSuccess({ type: 'pdf' }, { ...result, appliedRemovals: [item] }, () => false));
+    applyProcessSuccess(file, { ...result, appliedRemovals: [item] }, () => false);
+    assert.equal(file.status, 'done');
+});
+
+test('missing or inconsistent re-scans never offer the copy for download', () => {
+    const cleanedBuffer = new Uint8Array([1, 2]).buffer;
+    const verification = emptyMetadataForTest('jpeg');
+    for (const result of [
+        { cleanedBuffer },
+        { cleanedBuffer, verification: { file_type: 'jpeg' } },
+        { cleanedBuffer, verification: emptyMetadataForTest('png') },
+        { cleanedBuffer: new ArrayBuffer(0), verification }
+    ]) {
+        const file = { type: 'jpeg', cleanedData: null, status: 'processing' };
+        assert.throws(() => applyProcessSuccess(file, result, () => true), /re-scan/);
+        assert.equal(file.cleanedData, null);
+        assert.equal(file.status, 'processing');
+    }
 });
 
 test('file lifecycle releases source bytes and asks the worker to forget failed files', () => {
@@ -675,6 +1597,11 @@ test('worker state skips stale queued jobs after forget or clear', () => {
     assert.equal(state.pendingFileRequests.size, 0);
 });
 
+test('embedded image errors name the part that stopped document cleaning', () => {
+    const message = 'Could not clean an embedded TIFF image. Unsupported TIFF field type';
+    assert.equal(friendlyFileError('docx', new Error(message)), message);
+});
+
 test('worker file errors keep ZIP compression failures specific', () => {
     assert.equal(
         friendlyFileError('docx', new Error('Unsupported ZIP compression method 9')),
@@ -1006,13 +1933,20 @@ function makeMp3WithId3v1() {
     return concatBytes([audio, tag]);
 }
 
-function makePdfWithInfo() {
+function makePdfWithInfo({ attachment = false, caption = false } = {}) {
+    const names = attachment ? ' /Names << /EmbeddedFiles << /Names [(receipt.txt) 5 0 R] >> >>' : '';
+    const annotations = caption ? ' /Annots [<< /Type /Annot /Subtype /FreeText /Contents (Label) /Rect [0 0 6 6] >>]' : '';
     const objects = [
-        '1 0 obj\n<< /Type /Catalog /Pages 2 0 R >>\nendobj\n',
+        `1 0 obj\n<< /Type /Catalog /Pages 2 0 R${names} >>\nendobj\n`,
         '2 0 obj\n<< /Type /Pages /Kids [3 0 R] /Count 1 >>\nendobj\n',
-        '3 0 obj\n<< /Type /Page /Parent 2 0 R /MediaBox [0 0 10 10] >>\nendobj\n',
+        `3 0 obj\n<< /Type /Page /Parent 2 0 R /MediaBox [0 0 10 10]${annotations} >>\nendobj\n`,
         '4 0 obj\n<< /Author (Alice Author) /Producer (Secret Producer) >>\nendobj\n'
     ];
+    if (attachment) {
+        // Embedded files can be identified by a name tree alone.
+        objects.push('5 0 obj\n<< /F (receipt.txt) /EF << /F 6 0 R >> >>\nendobj\n');
+        objects.push('6 0 obj\n<< /Length 4 >>\nstream\nGone\nendstream\nendobj\n');
+    }
     let body = '%PDF-1.4\n';
     const offsets = [];
     for (const object of objects) {
@@ -1030,12 +1964,89 @@ function makePdfWithInfo() {
     return asciiBytes(body);
 }
 
-function makeDocxWithCoreProperties() {
+function makeDocxWithCoreProperties(changes = '') {
     return storedZip([
         ['[Content_Types].xml', asciiBytes('<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Override PartName="/word/document.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml"/><Override PartName="/docProps/core.xml" ContentType="application/vnd.openxmlformats-package.core-properties+xml"/></Types>')],
-        ['word/document.xml', asciiBytes('<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body><w:p><w:r><w:t>Keep me</w:t></w:r></w:p></w:body></w:document>')],
+        ['word/document.xml', asciiBytes(`<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body><w:p>${changes}<w:r><w:t>Keep me</w:t></w:r></w:p></w:body></w:document>`)],
         ['docProps/core.xml', asciiBytes('<cp:coreProperties xmlns:cp="http://schemas.openxmlformats.org/package/2006/metadata/core-properties" xmlns:dc="http://purl.org/dc/elements/1.1/"><dc:creator>Secret Author</dc:creator><cp:lastModifiedBy>Secret Reviewer</cp:lastModifiedBy></cp:coreProperties>')]
     ]);
+}
+
+// Read one part of these test ZIPs, including parts compressed during cleaning.
+function zipText(bytes, name) {
+    const zip = Buffer.from(bytes);
+    let at = 0;
+    while (zip.readUInt32LE(at) === 0x04034b50) {
+        const method = zip.readUInt16LE(at + 8);
+        const nameEnd = at + 30 + zip.readUInt16LE(at + 26);
+        const start = nameEnd + zip.readUInt16LE(at + 28);
+        const end = start + zip.readUInt32LE(at + 18);
+        if (zip.toString('utf8', at + 30, nameEnd) === name) {
+            const data = zip.subarray(start, end);
+            assert.ok(method === 0 || method === 8);
+            return (method === 0 ? data : inflateRawSync(data)).toString('utf8');
+        }
+        at = end;
+    }
+}
+
+function makeWorkbook(expression, {
+    names = '', application = 'Microsoft Excel', linked = true, mode = 'manual',
+    text, missing = false, blank = false, singleSheet = false, observer = '', details = false, chartSource = ''
+} = {}) {
+    const ns = 'http://schemas.openxmlformats.org/spreadsheetml/2006/main';
+    const rid = 'http://schemas.openxmlformats.org/officeDocument/2006/relationships';
+    const rel = 'http://schemas.openxmlformats.org/package/2006/relationships';
+    const entries = [
+        ['[Content_Types].xml', asciiBytes('<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Override PartName="/xl/workbook.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet.main+xml"/></Types>')],
+        ['_rels/.rels', asciiBytes(`<Relationships xmlns="${rel}">
+            <Relationship Id="b" Type="${rid}/officeDocument" Target="xl/workbook.xml"/>
+            ${linked ? `<Relationship Id="p" Type="${rid}/extended-properties" Target="docProps/app.xml"/>` : ''}
+            </Relationships>`)],
+        ['docProps/app.xml', asciiBytes(`<Properties xmlns="http://schemas.openxmlformats.org/officeDocument/2006/extended-properties"><Application>${application}</Application></Properties>`)],
+        ['docProps/core.xml', asciiBytes('<coreProperties><creator>Private author</creator></coreProperties>')],
+        ['xl/workbook.xml', asciiBytes(`<workbook xmlns="${ns}" xmlns:r="${rid}"><sheets>
+            <sheet name="Summary" sheetId="1" r:id="a"/>${singleSheet ? '' : '<sheet name="Data" state="veryHidden" sheetId="2" r:id="b"/>'}
+            </sheets>${names}<calcPr calcMode="${mode}"/></workbook>`)],
+        ['xl/_rels/workbook.xml.rels', asciiBytes(`<Relationships xmlns="${rel}">
+            <Relationship Id="a" Type="${rid}/worksheet" Target="worksheets/one.xml"/>
+            ${singleSheet ? '' : `<Relationship Id="b" Type="${rid}/worksheet" Target="worksheets/two.xml"/>`}</Relationships>`)],
+        ['xl/worksheets/one.xml', asciiBytes(`<worksheet xmlns="${ns}"><sheetData>
+            ${singleSheet || observer ? `<row r="1"><c r="B1"><v>12</v></c></row><row r="2"><c r="B2" t="inlineStr"><is><t>${observer ? 'STABLE' : 'Visible text'}</t></is></c></row>` : ''}
+            <row r="4"><c r="B4"${text === undefined ? '' : ' t="str"'}><f>${expression}</f>${missing ? '' : `<v>${text ?? '0'}</v>`}</c></row>${observer}</sheetData>${chartSource ? `<drawing xmlns:r="${rid}" r:id="a"/>` : ''}</worksheet>`)]
+    ];
+    if (!singleSheet) {
+        entries.push(['xl/worksheets/two.xml', asciiBytes(`<worksheet xmlns="${ns}"><sheetData>
+            <row r="1">${blank ? '<c r="A1"/>' : '<c r="A1" t="inlineStr"><is><t>Hidden example</t></is></c>'}${observer ? '<c r="B1"><v>91</v></c>' : ''}</row></sheetData></worksheet>`)]);
+    }
+    if (chartSource) {
+        const chart = 'http://schemas.openxmlformats.org/drawingml/2006/chart';
+        const link = (kind, target) => asciiBytes(`<Relationships xmlns="${rel}"><Relationship Id="a" Type="${rid}/${kind}" Target="../${target}"/></Relationships>`);
+        entries.push(['xl/worksheets/_rels/one.xml.rels', link('drawing', 'drawings/d.xml')],
+            ['xl/drawings/d.xml', asciiBytes(`<drawing xmlns:c="${chart}" xmlns:r="${rid}"><c:chart r:id="a"/></drawing>`)],
+            ['xl/drawings/_rels/d.xml.rels', link('chart', 'charts/c.xml')],
+            ['xl/charts/c.xml', asciiBytes(`<c:chartSpace xmlns:c="${chart}"><c:chart><c:plotArea><c:barChart>
+                <c:ser><c:tx><c:strRef><c:f>${chartSource}</c:f></c:strRef></c:tx></c:ser>
+                </c:barChart></c:plotArea></c:chart></c:chartSpace>`)]);
+    }
+    if (details) {
+        const rewrite = (path, search, replacement) => {
+            const row = entries.find(([part]) => part === path);
+            const xml = new TextDecoder().decode(row[1]);
+            assert.ok(xml.includes(search));
+            row[1] = asciiBytes(xml.replace(search, replacement));
+        };
+        rewrite('xl/workbook.xml', '<sheets>', '<fileVersion appName="PrivateBuild" rupBuild="573"/><sheets>');
+        rewrite('[Content_Types].xml', '</Types>',
+            '<Override PartName="/xl/theme/theme1.xml" ContentType="application/vnd.openxmlformats-officedocument.theme+xml"/></Types>');
+        rewrite('xl/_rels/workbook.xml.rels', '</Relationships>',
+            `<Relationship Id="t" Type="${rid}/theme" Target="/xl/theme/theme1.xml"/></Relationships>`);
+        const slots = 'dk1 lt1 dk2 lt2 accent1 accent2 accent3 accent4 accent5 accent6 hlink folHlink'.split(' ');
+        const palette = slots.map(tag => `<a:${tag}><a:srgbClr val="156FA1"/></a:${tag}>`).join('');
+        entries.push(['xl/theme/theme1.xml', asciiBytes(`<a:theme xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main">
+            <a:themeElements><a:clrScheme name="PrivatePalette">${palette}</a:clrScheme></a:themeElements></a:theme>`)]);
+    }
+    return storedZip(entries);
 }
 
 function storedZip(entries) {
@@ -1118,3 +2129,11 @@ function crc32(data) {
     }
     return (crc ^ 0xffffffff) >>> 0;
 }
+
+test('export names omit source identifiers unless explicitly requested', () => {
+    const file = { name: 'Patient_123.jpg', type: 'jpeg' };
+    assert.equal(exportName(file, 0), 'file-1.jpg');
+    assert.equal(exportName(file, 2, true), 'Patient_123_clean.jpg');
+    assert.equal(exportName({ name: 'Private.Address', type: 'pdf' }, 1, false), 'file-2.pdf');
+    assert.equal(exportName({ name: 'Interview.OPUS', type: 'ogg' }, 2), 'file-3.opus');
+});

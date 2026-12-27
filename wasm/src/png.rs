@@ -5,7 +5,9 @@ const PNG_SIGNATURE: [u8; 8] = [0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A];
 
 // Critical chunks and visual-state chunks that must be preserved.
 const CRITICAL_CHUNKS: [&[u8; 4]; 4] = [b"IHDR", b"PLTE", b"IDAT", b"IEND"];
-const VISUAL_CHUNKS: [&[u8; 4]; 5] = [b"tRNS", b"sRGB", b"gAMA", b"cHRM", b"iCCP"];
+const VISUAL_CHUNKS: [&[u8; 4]; 9] = [
+    b"tRNS", b"sRGB", b"gAMA", b"cHRM", b"iCCP", b"pHYs", b"cICP", b"mDCV", b"cLLI",
+];
 const APNG_CHUNKS: [&[u8; 4]; 3] = [b"acTL", b"fcTL", b"fdAT"];
 
 fn read_u32_be(data: &[u8], offset: usize) -> u32 {
@@ -77,6 +79,13 @@ fn validate_chunk_structure(
 ) -> Result<(), String> {
     if !is_valid_chunk_type(chunk_type) {
         return Err("Invalid PNG chunk type".to_string());
+    }
+    match chunk_type {
+        b"pHYs" if length != 9 => return Err("Invalid PNG pHYs length".into()),
+        b"cICP" if length != 4 => return Err("Invalid PNG cICP length".into()),
+        b"mDCV" if length != 24 => return Err("Invalid PNG mDCV length".into()),
+        b"cLLI" if length != 8 => return Err("Invalid PNG cLLI length".into()),
+        _ => {}
     }
 
     if !structure.saw_ihdr {
@@ -223,6 +232,9 @@ pub fn extract_metadata(data: &[u8]) -> MetadataInfo {
                         });
                     }
                 }
+                b"eXIf"
+                    if crate::jpeg::orientation_only(chunk_data).as_deref() == Some(chunk_data) => {
+                }
                 b"eXIf" => {
                     total_bytes += length + 12;
                     entries.push(MetadataEntry {
@@ -250,9 +262,7 @@ pub fn extract_metadata(data: &[u8]) -> MetadataInfo {
                         });
                     }
                 }
-                b"iCCP" => {
-                    // ICC profiles affect color rendering, so they are preserved.
-                }
+                b"iCCP" => entries.push(MetadataEntry::preserved_profile()),
                 b"sRGB" => {
                     // Color-management chunks are preserved to avoid changing appearance.
                 }
@@ -261,20 +271,6 @@ pub fn extract_metadata(data: &[u8]) -> MetadataInfo {
                 }
                 b"cHRM" => {
                     // Color-management chunks are preserved to avoid changing appearance.
-                }
-                b"pHYs" => {
-                    total_bytes += length + 12;
-                    if length >= 9 {
-                        let ppux = read_u32_be(chunk_data, 0);
-                        let ppuy = read_u32_be(chunk_data, 4);
-                        let unit = chunk_data[8];
-                        let unit_str = if unit == 1 { "meter" } else { "unknown" };
-                        entries.push(MetadataEntry {
-                            category: "Physical".to_string(),
-                            name: "Pixel Dimensions".to_string(),
-                            value: format!("{}x{} per {}", ppux, ppuy, unit_str),
-                        });
-                    }
                 }
                 _ => {
                     if is_ancillary_chunk(chunk_type) && !is_preserved_chunk(chunk_type) {
@@ -313,6 +309,27 @@ pub fn extract_metadata(data: &[u8]) -> MetadataInfo {
     }
 }
 
+fn write_chunk(out: &mut Vec<u8>, kind: &[u8; 4], payload: &[u8]) {
+    out.extend_from_slice(&(payload.len() as u32).to_be_bytes());
+    let start = out.len();
+    out.extend_from_slice(kind);
+    out.extend_from_slice(payload);
+    out.extend_from_slice(&crc32fast::hash(&out[start..]).to_be_bytes());
+}
+
+// The PNG keyword is a separate, potentially identifying name. Replace it
+// only if the compressed profile itself is supported and completely decoded.
+fn clean_iccp(data: &[u8]) -> Option<Vec<u8>> {
+    let name_end = data.iter().take(80).position(|&byte| byte == 0)?;
+    if name_end == 0 || data.get(name_end + 1) != Some(&0) {
+        return None;
+    }
+    let compressed = crate::icc::rename_zlib(&data[name_end + 2..])?;
+    let mut payload = b"ICC Profile\0\0".to_vec();
+    payload.extend(compressed);
+    Some(payload)
+}
+
 pub fn remove_metadata(data: &[u8]) -> Result<Vec<u8>, String> {
     if data.len() < 8 || data[0..8] != PNG_SIGNATURE {
         return Err("Not a valid PNG file".to_string());
@@ -340,7 +357,17 @@ pub fn remove_metadata(data: &[u8]) -> Result<Vec<u8>, String> {
         // Total chunk size: length(4) + type(4) + data(length) + CRC(4)
         let chunk_size = chunk_end - offset;
 
-        if is_preserved_chunk(chunk_type) {
+        if chunk_type == b"eXIf" {
+            if let Some(tiff) = crate::jpeg::orientation_only(&data[offset + 8..chunk_end - 4]) {
+                write_chunk(&mut result, b"eXIf", &tiff);
+            }
+        } else if chunk_type == b"iCCP" {
+            if let Some(payload) = clean_iccp(&data[offset + 8..chunk_end - 4]) {
+                write_chunk(&mut result, b"iCCP", &payload);
+            } else {
+                result.extend_from_slice(&data[offset..chunk_end]);
+            }
+        } else if is_preserved_chunk(chunk_type) {
             result.extend_from_slice(&data[offset..offset + chunk_size]);
         }
 
@@ -574,5 +601,43 @@ mod tests {
             remove_metadata(&png),
             Err("Unsupported critical PNG VpAg chunk".to_string())
         );
+    }
+
+    #[test]
+    fn preserves_orientation_and_hdr_chunks_without_other_exif() {
+        let minimal = b"MM\0*\0\0\0\x08\0\x01\x01\x12\0\x03\0\0\0\x01\0\x06\0\0\0\0\0\0";
+        let prefix = [
+            PNG_SIGNATURE.to_vec(),
+            chunk(b"IHDR", &[0; 13]),
+            chunk(b"cICP", &[9, 16, 0, 1]),
+            chunk(b"mDCV", &[1; 24]),
+            chunk(b"cLLI", &[2; 8]),
+        ]
+        .concat();
+        let suffix = [chunk(b"IDAT", &[1, 2, 3]), chunk(b"IEND", &[])].concat();
+        let original = [
+            prefix.clone(),
+            chunk(b"eXIf", &[minimal.as_slice(), b"private"].concat()),
+            suffix.clone(),
+        ]
+        .concat();
+        let copy = remove_metadata(&original).unwrap();
+        validate(&copy).unwrap();
+        assert_eq!(copy, [prefix, chunk(b"eXIf", minimal), suffix].concat());
+        assert!(extract_metadata(&copy).metadata_found.is_empty());
+        assert_eq!(copy, remove_metadata(&copy).unwrap());
+    }
+
+    #[test]
+    fn removes_the_png_keyword_and_compressed_profile_name_together() {
+        use crate::icc::tests::{expected, zlib, SAMPLE};
+        let input = [b"Author name\0\0".to_vec(), zlib(SAMPLE)].concat();
+        let want = [b"ICC Profile\0\0".to_vec(), zlib(&expected())].concat();
+        assert_eq!(clean_iccp(&input), Some(want.clone()));
+        assert_eq!(clean_iccp(&want), Some(want));
+        let mut unsupported = input;
+        unsupported[12] = 1;
+        assert!(clean_iccp(&unsupported).is_none());
+        assert!(clean_iccp(b"bad\0\0truncated").is_none());
     }
 }
