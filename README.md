@@ -156,8 +156,15 @@ Prerequisites:
 npm run build
 npm test
 npm run dist
-npm run serve
+npm run serve:dist
 ```
+
+Use `npm run serve` to work directly from `web/`. For a release, serve the full
+`dist/` directory. The build gives the stylesheet, JavaScript modules, worker
+and WebAssembly processor a shared directory name based on their contents.
+This keeps a returning browser from pairing a new page with an older processor
+while it updates its offline copy. Open tabs keep their current version until
+you reload. Finish any work in the tab first.
 
 For a full local release check, also run:
 

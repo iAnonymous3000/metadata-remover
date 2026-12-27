@@ -1,5 +1,8 @@
+// The distribution build sets this to the digest used in index.html.
+const BUILD = '';
+const ASSET_DIR = BUILD ? `assets-${BUILD}/` : '';
 const CACHE_PREFIX = `metadata-remover:${self.registration.scope}:v`;
-const CACHE_NAME = `${CACHE_PREFIX}46`;
+const CACHE_NAME = `${CACHE_PREFIX}${BUILD || 'dev'}`;
 const ASSETS = [
     '.',
     'index.html',
@@ -7,7 +10,7 @@ const ASSETS = [
     'icon.svg',
     'icon-192.png',
     'icon-512.png',
-    'css/style.css?v=c6231603e8c0',
+    'css/style.css',
     'js/app.js',
     'js/content-options.js',
     'js/download-names.js',
@@ -26,24 +29,40 @@ const ASSETS = [
 ];
 
 self.addEventListener('install', (event) => {
+    event.waitUntil(installApp());
+});
+
+async function installApp() {
     // Pages can still have the previous app in the browser's HTTP cache.
     // Refresh every asset together before replacing the offline worker.
-    const requests = ASSETS.map(path =>
-        new Request(new URL(path, self.registration.scope), { cache: 'reload' })
-    );
-    event.waitUntil(
-        caches.open(CACHE_NAME)
-            .then((cache) => cache.addAll(requests))
-            .then(() => self.skipWaiting())
-    );
-});
+    const requests = ASSETS.map(path => {
+        const asset = path.includes('/') ? ASSET_DIR + path : path;
+        return new Request(new URL(asset, self.registration.scope), { cache: 'reload' });
+    });
+    const cache = await caches.open(CACHE_NAME);
+    await cache.addAll(requests);
+    // A CDN can return 200 for an older page during a deployment. Keep the
+    // working offline copy if either entry point refers to another build.
+    if (BUILD) {
+        for (const path of ['.', 'index.html']) {
+            const page = await cache.match(new URL(path, self.registration.scope).href);
+            const html = await page?.text();
+            if (!html?.includes(`src="${ASSET_DIR}js/app.js"`) ||
+                !html.includes(`href="${ASSET_DIR}css/style.css"`)) {
+                await caches.delete(CACHE_NAME);
+                throw new Error('The page and local processor are from different builds.');
+            }
+        }
+    }
+    await self.skipWaiting();
+}
 
 async function removeOldAppCaches() {
     // CacheStorage is shared by every project hosted on this origin.
     const index = new URL('index.html', self.registration.scope).href;
     for (const key of await caches.keys()) {
         if (key === CACHE_NAME) continue;
-        const ourVersion = key.startsWith(CACHE_PREFIX) && /^\d+$/.test(key.slice(CACHE_PREFIX.length));
+        const ourVersion = key.startsWith(CACHE_PREFIX) && /^(?:\d+|[a-f0-9]{16}|dev)$/.test(key.slice(CACHE_PREFIX.length));
         const legacy = /^metadata-remover-v(?:[1-9]|1\d|2\d)$/.test(key);
         if (ourVersion || (legacy && await (await caches.open(key)).match(index))) {
             await caches.delete(key);
@@ -80,7 +99,10 @@ function networkFirst(request, fallbackUrl = null, event = null, {
     const networkResponse = fetch(request);
     const cacheUpdate = networkResponse
         .then((response) => {
-            if (!response.ok) return undefined;
+            // Keep the installed offline page with its own assets until an
+            // entire update succeeds, even if a newer page is already live.
+            if (!response.ok || fallbackUrl) return undefined;
+            if (BUILD && !request.url.startsWith(self.registration.scope + ASSET_DIR)) return undefined;
             return caches.open(CACHE_NAME)
                 .then((cache) => cache.put(request, response.clone()));
         })

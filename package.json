@@ -13,7 +13,7 @@
     "check:js": "node --check web/js/app.js && node --check web/js/content-options.js && node --check web/js/download-names.js && node --check web/js/file-lifecycle.js && node --check web/js/memory-budget.js && node --check web/js/metadata-modal.js && node --check web/js/metadata-summary.js && node --check web/js/sample-jpeg.js && node --check web/js/visual-verification-queue.js && node --check web/js/worker-errors.js && node --check web/js/worker-state.js && node --check web/js/worker.js && node --check web/js/zip-download.js && node --check test/metadata-ui.test.js && node --check test/hosting.test.js && node --check test/docs.test.js",
     "test:js": "node --test test/metadata-ui.test.js test/hosting.test.js test/docs.test.js",
     "test": "npm run check:js && npm run build && npm run test:js",
-    "dist": "npm run build && rm -rf dist && mkdir -p dist && cp -R web/. dist/",
+    "dist": "npm run build && rm -rf dist && node scripts/build-site.js",
     "release-check": "npm run check:rust && npm run check:wasm-determinism && npm test && npm run dist",
     "serve": "npx --yes serve web -p 3000",
     "serve:dist": "npx --yes serve dist -p 3000",

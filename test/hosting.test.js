@@ -1,8 +1,12 @@
 import assert from 'node:assert/strict';
+import { execFileSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { constants } from 'node:fs';
-import { access, readFile } from 'node:fs/promises';
+import { access, appendFile, cp, mkdtemp, readFile, readdir, rm } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import { test } from 'node:test';
+import { fileURLToPath } from 'node:url';
 import { runInNewContext } from 'node:vm';
 
 test('GitHub Pages build does not ship inert custom header rules', async () => {
@@ -60,18 +64,93 @@ test('service worker keeps runtime cache updates alive for fetch events', async 
     assert.match(sw, /\.catch\(\(\) => undefined\)/);
 });
 
-test('the page and offline cache use the same content-specific stylesheet URL', async () => {
-    // Firefox can reuse a previous document's stylesheet even after the
-    // service worker has fetched the updated styles for the approval controls.
-    const [html, sw, css] = await Promise.all([
-        readFile(new URL('../web/index.html', import.meta.url), 'utf8'),
-        readFile(new URL('../web/sw.js', import.meta.url), 'utf8'),
-        readFile(new URL('../web/css/style.css', import.meta.url))
-    ]);
-    const hash = createHash('sha256').update(css).digest('hex').slice(0, 12);
-    const path = `css/style.css?v=${hash}`;
-    assert.ok(html.includes(`rel="stylesheet" href="${path}"`), `Expected ${path} in index.html`);
-    assert.ok(serviceWorkerAssets(sw).includes(path), `Expected ${path} in sw.js`);
+async function siteBuilder(t) {
+    const cwd = await mkdtemp(join(tmpdir(), 'metadata-site-'));
+    t.after(() => rm(cwd, { recursive: true, force: true }));
+    await cp(new URL('../web', import.meta.url), join(cwd, 'web'), { recursive: true });
+    return async (change) => {
+        if (change) await appendFile(join(cwd, 'web', change), '\n');
+        const dist = join(cwd, 'dist');
+        await rm(dist, { recursive: true, force: true });
+        execFileSync(process.execPath, [fileURLToPath(new URL('../scripts/build-site.js', import.meta.url))], { cwd });
+        const html = await readFile(join(dist, 'index.html'), 'utf8');
+        const sw = await readFile(join(dist, 'sw.js'), 'utf8');
+        const directory = html.match(/<script type="module" src="(assets-[a-f0-9]{16}\/)js\/app\.js">/)?.[1];
+        assert.ok(directory, 'Version the entry point before the old service worker can load it');
+        assert.ok(html.includes(`rel="stylesheet" href="${directory}css/style.css"`));
+        return { directory, html, sw, dist };
+    };
+}
+
+test('changing just a dependency changes the first page, worker, CSS and WASM URLs together', async (t) => {
+    const build = await siteBuilder(t);
+    const first = await build();
+    assert.deepEqual(await build(), first);
+    const versions = new Set([first.directory]);
+    for (const path of ['js/file-lifecycle.js', 'js/worker.js', 'wasm/metadata_remover_bg.wasm', 'css/style.css']) {
+        const { directory, dist } = await build(path);
+        assert.ok(!versions.has(directory), path);
+        versions.add(directory);
+        for (const entry of ['js/app.js', 'js/worker.js', 'wasm/metadata_remover.js', 'wasm/metadata_remover_bg.wasm', 'css/style.css']) {
+            await access(join(dist, directory, entry));
+            await assert.rejects(access(join(dist, entry)), { code: 'ENOENT' });
+        }
+    }
+});
+
+test('the deployed offline copy matches every published asset and refuses a stale entry page', async (t) => {
+    const build = await siteBuilder(t);
+    const { html, sw, directory, dist } = await build();
+    const scope = 'https://example.test/metadata-remover/';
+    const entries = await readdir(dist, { recursive: true, withFileTypes: true });
+    const published = entries.filter(e => e.isFile() && e.name !== 'sw.js')
+        .map(e => join(e.parentPath, e.name).slice(dist.length + 1).replaceAll('\\', '/')).sort();
+    const expected = [scope, ...published.map(path => scope + path)];
+    let stale;
+    let activated = 0;
+    const cache = {
+        async addAll(requests) {
+            assert.deepEqual(Array.from(requests, r => r.url).sort(), expected);
+            assert.ok(requests.every(r => r.cache === 'reload'));
+        },
+        async match(url) {
+            return new Response(url === stale ? '<script src="js/app.js"></script>' : html);
+        }
+    };
+    const { install, name } = runInNewContext(sw + '\n({install: installApp, name: CACHE_NAME})', {
+        self: {
+            registration: { scope },
+            addEventListener() {},
+            skipWaiting() { activated++; }
+        },
+        caches: {
+            async open() { return cache; },
+            async delete(key) { assert.equal(key, name); }
+        },
+        URL, Request
+    });
+    assert.equal(name, `metadata-remover:${scope}:v${directory.slice(7, -1)}`);
+    for (stale of [scope, scope + 'index.html']) {
+        await assert.rejects(install(), /different builds/);
+        assert.equal(activated, 0);
+    }
+    stale = null;
+    await install();
+    assert.equal(activated, 1);
+});
+
+test('a newer online page cannot replace the working offline page during a partial update', async () => {
+    const sw = await readFile(new URL('../web/sw.js', import.meta.url), 'utf8');
+    const url = 'https://example.test/metadata-remover/';
+    const cached = new Map([[url, new Response('installed')]]);
+    const caches = mockServiceWorkerCaches(cached);
+    const networkFirst = loadNetworkFirst(sw, { caches, fetch: async () => new Response('new') });
+    const pending = [];
+    const response = await networkFirst({ url }, url, { waitUntil: p => pending.push(p) });
+    await Promise.all(pending);
+    assert.equal(await response.text(), 'new');
+    assert.equal(caches.puts.length, 0);
+    assert.equal(await cached.get(url).text(), 'installed');
 });
 
 test('installation refreshes all Pages assets before activating an offline update', async () => {
@@ -132,7 +211,8 @@ test('activation removes only our obsolete caches on a shared Pages origin', asy
     });
     const keep = [current, 'other-v1', 'metadata-remover-vacation', 'metadata-remover-v8',
         'metadata-remover:https://example.test/other/:v1'];
-    const keys = new Set([...keep, 'metadata-remover-v29', `metadata-remover:${scope}:v1`]);
+    const keys = new Set([...keep, 'metadata-remover-v29', `metadata-remover:${scope}:v1`,
+        `metadata-remover:${scope}:vf00d709d24bbe810`]);
     await remove();
     assert.deepEqual([...keys], keep);
 });

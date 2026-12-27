@@ -45,9 +45,6 @@ import {
     unavailableVisualProof
 } from './visual-verification-queue.js';
 
-// Detect base path for GitHub Pages (handles /repo-name/ subpath).
-const scriptUrl = import.meta.url;
-const basePath = scriptUrl.substring(0, scriptUrl.lastIndexOf('/js/'));
 // Best-effort direct-open guard for the GitHub Pages build. A real
 // clickjacking block requires a frame-ancestors response header.
 const isFramed = window.self !== window.top;
@@ -110,6 +107,7 @@ const modalClose = document.querySelector('.modal-close');
 const srStatus = document.getElementById('sr-status');
 let lastFocusedElement = null;
 
+clearDropFeedback();
 if (isFramed) {
     bustFrame();
     showLoadError('Open Metadata Remover directly in a new tab to clean files safely.');
@@ -2163,7 +2161,8 @@ function registerServiceWorker() {
         return;
     }
 
-    navigator.serviceWorker.register(`${basePath}/sw.js`).catch((e) => {
+    // The worker lives beside the page, outside the build-specific assets.
+    navigator.serviceWorker.register(new URL('./sw.js', location.href)).catch((e) => {
         console.warn('Service worker registration failed:', e);
     });
 }
