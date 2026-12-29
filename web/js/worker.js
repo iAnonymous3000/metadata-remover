@@ -20,14 +20,14 @@ const WASM_PATH = `${basePath}/wasm/metadata_remover.js`;
 let wasmModule = null;
 const fileState = createWorkerFileState();
 // A late cancel must not retain the ID of an already finished archive.
-const pendingZipRequests = new Set();
+const pendingZipRequests = new Map();
 const ready = initWasm();
 let messageQueue = Promise.resolve();
 
 self.addEventListener('message', (event) => {
     const message = event.data;
     if (message?.type === 'cancel-zip' && message.requestId) {
-        pendingZipRequests.delete(message.requestId);
+        pendingZipRequests.get(message.requestId)?.abort();
         return;
     }
 
@@ -35,7 +35,7 @@ self.addEventListener('message', (event) => {
         return;
     }
 
-    if (message?.type === 'zip') pendingZipRequests.add(message.requestId);
+    if (message?.type === 'zip') pendingZipRequests.set(message.requestId, new AbortController());
     const generation = beginFileMessage(fileState, message);
     messageQueue = messageQueue.then(
         () => runQueuedMessage(message, generation),
@@ -181,7 +181,7 @@ async function processFile(message, generation) {
 
 async function createZipDownload(message) {
     const zip = await createZip(message.entries || [], {
-        shouldCancel: () => !pendingZipRequests.has(message.requestId),
+        signal: pendingZipRequests.get(message.requestId).signal,
         onProgress(progress) {
             self.postMessage({
                 type: 'zip-progress',

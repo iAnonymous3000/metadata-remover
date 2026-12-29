@@ -16,7 +16,7 @@ const CRC32_TABLE = Array.from({ length: 256 }, (_, index) => {
 
 export async function createZip(entries, {
     onProgress = null,
-    shouldCancel = null
+    signal = null
 } = {}) {
     if (entries.length > ZIP16_MAX) {
         throw new Error('Too many files for this ZIP download.');
@@ -40,21 +40,21 @@ export async function createZip(entries, {
     reportProgress(0);
 
     for (const [index, entry] of entries.entries()) {
-        throwIfCanceled(shouldCancel);
+        throwIfCanceled(signal);
 
         const nameBytes = new TextEncoder().encode(entry.name);
         if (nameBytes.byteLength > ZIP16_MAX) {
             throw new Error('A cleaned filename is too long for ZIP download.');
         }
 
-        const data = await entryDataBytes(entry.data);
-        throwIfCanceled(shouldCancel);
+        const data = await entryDataBytes(entry.data, signal);
+        throwIfCanceled(signal);
         if (data.byteLength > ZIP32_MAX || offset > ZIP32_MAX) {
             throw new Error('Batch is too large for ZIP download.');
         }
 
         const crc = await crc32(data, {
-            shouldCancel,
+            signal,
             onChunk(chunkBytes) {
                 processedBytes += chunkBytes;
                 reportProgress(index);
@@ -103,7 +103,7 @@ export async function createZip(entries, {
     return new Blob([...localParts, ...centralParts, end], { type: 'application/zip' });
 }
 
-async function entryDataBytes(data) {
+async function entryDataBytes(data, signal) {
     if (data instanceof Uint8Array) {
         return data;
     }
@@ -114,9 +114,24 @@ async function entryDataBytes(data) {
         return new Uint8Array(data.buffer, data.byteOffset, data.byteLength);
     }
     if (data && typeof data.arrayBuffer === 'function') {
-        return new Uint8Array(await data.arrayBuffer());
+        return new Uint8Array(await readUnlessCanceled(data, signal));
     }
     throw new Error('ZIP entry data is not readable.');
+}
+
+// A blob read cannot be interrupted, so stop waiting for it instead.
+async function readUnlessCanceled(blob, signal) {
+    if (!signal) return blob.arrayBuffer();
+    let onAbort;
+    const canceled = new Promise((_, reject) => {
+        onAbort = () => reject(cancelError());
+        signal.addEventListener('abort', onAbort, { once: true });
+    });
+    try {
+        return await Promise.race([blob.arrayBuffer(), canceled]);
+    } finally {
+        signal.removeEventListener('abort', onAbort);
+    }
 }
 
 function entryDataSize(data) {
@@ -138,11 +153,11 @@ function zipHeader(size, signature) {
 
 async function crc32(data, {
     onChunk = null,
-    shouldCancel = null
+    signal = null
 } = {}) {
     let crc = 0xffffffff;
     for (let offset = 0; offset < data.byteLength; offset += CRC_CHUNK_BYTES) {
-        throwIfCanceled(shouldCancel);
+        throwIfCanceled(signal);
         const end = Math.min(data.byteLength, offset + CRC_CHUNK_BYTES);
         for (let index = offset; index < end; index++) {
             crc = CRC32_TABLE[(crc ^ data[index]) & 0xff] ^ (crc >>> 8);
@@ -153,10 +168,14 @@ async function crc32(data, {
     return (crc ^ 0xffffffff) >>> 0;
 }
 
-function throwIfCanceled(shouldCancel) {
-    if (shouldCancel?.()) {
-        throw new Error('ZIP download was canceled.');
+function throwIfCanceled(signal) {
+    if (signal?.aborted) {
+        throw cancelError();
     }
+}
+
+function cancelError() {
+    return new Error('ZIP download was canceled.');
 }
 
 function yieldToWorker() {

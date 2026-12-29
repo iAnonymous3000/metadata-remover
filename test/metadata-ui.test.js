@@ -1,6 +1,8 @@
 import assert from 'node:assert/strict';
+import { createHash } from 'node:crypto';
 import { readFile } from 'node:fs/promises';
 import { before, test } from 'node:test';
+import { runInNewContext } from 'node:vm';
 import { inflateRawSync } from 'node:zlib';
 
 import {
@@ -1656,20 +1658,112 @@ test('ZIP download helper accepts blobs and reports build progress', async () =>
 });
 
 test('ZIP download helper can cancel during chunked CRC work', async () => {
-    let canceled = false;
+    const controller = new AbortController();
     await assert.rejects(
         createZip([
             { name: 'large.bin', data: new Uint8Array((4 * 1024 * 1024) + 1) }
         ], {
-            shouldCancel: () => canceled,
+            signal: controller.signal,
             onProgress(update) {
                 if (update.processedBytes > 0) {
-                    canceled = true;
+                    controller.abort();
                 }
             }
         }),
         /ZIP download was canceled/
     );
+});
+
+test('ZIP download bytes stay the same for a normal batch', async () => {
+    const entries = [
+        { name: 'one.txt', data: new Blob([asciiBytes('one')]) },
+        { name: 'two.txt', data: asciiBytes('two') }
+    ];
+    for (const options of [{}, { signal: new AbortController().signal }]) {
+        const zip = await createZip(entries, options);
+        assert.equal(
+            createHash('sha256').update(Buffer.from(await zip.arrayBuffer())).digest('hex'),
+            'd51dfbc231830fcb3c0f6eb405693725a373bbc7fe2f41dc08703d26480c4fd4'
+        );
+    }
+});
+
+test('canceling a ZIP with a stuck read frees the worker queue', async () => {
+    const worker = await workerHarness();
+    const stuck = stuckEntry();
+    worker.send({ type: 'zip', requestId: 1, entries: [stuck.entry] });
+    assert.equal(await settlesTo(() => stuck.reads === 1), true, 'the ZIP read starts');
+
+    worker.send({ type: 'analyze', requestId: 2, id: 'later', file: new Blob([makeMp3WithId3v1()]) });
+    // Control: without a cancel, the read really does hold up the queue.
+    assert.equal(await settlesTo(() => worker.reply(2)), false);
+    assert.equal(worker.reply(1), undefined);
+
+    worker.send({ type: 'cancel-zip', requestId: 1 });
+    assert.equal(await settlesTo(() => worker.reply(2)), true, 'later messages run after the cancel');
+    assert.equal(worker.reply(1).type, 'failed');
+    assert.match(worker.reply(1).error, /ZIP download was canceled/);
+    assert.equal(worker.reply(2).type, 'analyzed');
+
+    // The abandoned read may still finish. It must not revive the archive.
+    stuck.read.resolve(new ArrayBuffer(3));
+    worker.send({ type: 'zip', requestId: 3, entries: [{ name: 'ok.txt', data: new Blob(['ok']) }] });
+    assert.equal(await settlesTo(() => worker.reply(3)), true);
+    assert.equal(worker.reply(3).type, 'zip-created');
+    assert.equal(worker.posted.filter(({ requestId, type }) => requestId === 1 && type !== 'zip-progress').length, 1);
+});
+
+test('canceling a ZIP frees the page at once and ignores late worker replies', async () => {
+    const app = await zipAppHarness();
+    const first = app.downloadAllFiles();
+    assert.equal(app.sent.at(-1).type, 'zip');
+    assert.equal(app.zipActive(), true);
+
+    app.cancelActiveZipDownload();
+    assert.equal(app.zipActive(), false, 'the page does not wait for the worker');
+    assert.equal(app.actionsActive.at(-1), false, 'the buttons are refreshed after the ZIP is released');
+    assert.deepEqual({ ...app.sent.at(-1) }, { type: 'cancel-zip', requestId: 1 });
+    assert.equal(app.feedback.at(-1), 'The selection changed. Download the ZIP again.');
+
+    // Start another ZIP before the first one's replies arrive.
+    const second = app.downloadAllFiles();
+    const shown = app.feedback.length;
+    app.receive({ type: 'zip-progress', requestId: 1, completedEntries: 1, totalEntries: 1 });
+    app.receive({ type: 'zip-created', requestId: 1, blob: new Blob(['canceled']) });
+    app.receive({ type: 'failed', requestId: 1, error: 'ZIP download was canceled.' });
+    await first;
+    assert.equal(app.feedback.length, shown);
+    assert.equal(app.zipActive(), true, 'the old request must not release the new one');
+    assert.deepEqual(app.downloads, []);
+
+    const blob = new Blob(['current']);
+    app.receive({ type: 'zip-created', requestId: 2, blob });
+    await second;
+    assert.deepEqual(app.downloads, [blob]);
+    assert.equal(app.zipActive(), false);
+});
+
+test('a ZIP canceled while the worker restarts is never sent', async () => {
+    const app = await zipAppHarness({ ready: false });
+    const download = app.downloadAllFiles();
+    app.cancelActiveZipDownload();
+    assert.equal(app.zipActive(), false);
+
+    app.becomeReady();
+    await settlesTo(() => app.sent.length);
+    assert.deepEqual(app.sent, []);
+    await download;
+    assert.deepEqual(app.downloads, []);
+});
+
+test('a ZIP finished after the selection changed is not downloaded', async () => {
+    const app = await zipAppHarness();
+    const download = app.downloadAllFiles();
+    app.files.clear();
+    app.receive({ type: 'zip-created', requestId: 1, blob: new Blob(['stale']) });
+    await download;
+    assert.deepEqual(app.downloads, []);
+    assert.equal(app.feedback.at(-1), 'The selection changed. Download the ZIP again.');
 });
 
 test('metadata modal reset helper clears stale state and restores focus only when open', () => {
@@ -1867,6 +1961,122 @@ function escapeHtmlForTest(value) {
 async function settleMicrotasks() {
     await Promise.resolve();
     await Promise.resolve();
+}
+
+// True once the condition holds, or false after a bounded number of event loop
+// turns, so a stall fails its assertion instead of hanging the test run.
+async function settlesTo(condition, turns = 100) {
+    for (let turn = 0; turn < turns; turn++) {
+        if (condition()) return true;
+        await new Promise((resolve) => setTimeout(resolve, 0));
+    }
+    return Boolean(condition());
+}
+
+function stuckEntry() {
+    const read = deferred();
+    const stuck = {
+        read,
+        reads: 0,
+        entry: {
+            name: 'stuck.bin',
+            data: {
+                size: 3,
+                arrayBuffer() {
+                    stuck.reads += 1;
+                    return read.promise;
+                }
+            }
+        }
+    };
+    return stuck;
+}
+
+// Run the real worker module against a stand-in for its global scope.
+let workerLoads = 0;
+async function workerHarness() {
+    const posted = [];
+    let send;
+    globalThis.self = {
+        addEventListener(_type, listener) {
+            send = (data) => listener({ data });
+        },
+        postMessage(message) {
+            posted.push(message);
+        },
+        close() {}
+    };
+    await import(`../web/js/worker.js?harness=${++workerLoads}`);
+    assert.equal(await settlesTo(() => posted.length), true);
+    assert.equal(posted[0].type, 'ready');
+    return {
+        posted,
+        send,
+        reply: (id) => posted.find(({ requestId, type }) => requestId === id && type !== 'zip-progress')
+    };
+}
+
+// Run the page's own ZIP and messaging functions without its DOM.
+async function zipAppHarness({ ready = true } = {}) {
+    const source = await readFile(new URL('../web/js/app.js', import.meta.url), 'utf8');
+    const functions = [
+        'handleWorkerMessage', 'sendWorkerMessage', 'postWorkerControl',
+        'cancelActiveZipDownload', 'downloadAllFiles'
+    ].map((name) => {
+        const match = source.match(new RegExp(`^(?:async )?function ${name}\\([\\s\\S]*?^}$`, 'm'));
+        assert.ok(match, `${name} is in app.js`);
+        return match[0];
+    });
+    const file = { id: 'a', name: 'a.jpg', type: 'jpeg', cleanedData: asciiBytes('clean') };
+    const readiness = deferred();
+    const app = {
+        files: new Map([[file.id, file]]),
+        sent: [],
+        downloads: [],
+        feedback: [],
+        actionsActive: []
+    };
+    const context = {
+        Blob,
+        files: app.files,
+        worker: { postMessage: (message) => app.sent.push(message) },
+        workerReadyPromise: readiness.promise,
+        workbookDownloadApproval,
+        flaggedWorkbook,
+        canDownloadFile: () => true,
+        excludeWorkbooks: { checked: false },
+        keepNames: { checked: false },
+        confirmDownload: () => true,
+        uniqueFilename,
+        exportName,
+        URL: { createObjectURL: (blob) => blob },
+        triggerDownload: (blob) => app.downloads.push(blob),
+        showZipProgress: () => app.feedback.push('progress'),
+        showDropFeedback: (message) => app.feedback.push(message),
+        clearDropFeedback: () => app.feedback.push(''),
+        updateActions: () => app.actionsActive.push(app.zipActive())
+    };
+    const page = runInNewContext(`
+        let requestId = 0;
+        let activeZip = null;
+        let wasmReady = ${ready};
+        let fileCollectionGeneration = 0;
+        const pendingRequests = new Map();
+        ${functions.join('\n')}
+        ({
+            downloadAllFiles,
+            cancelActiveZipDownload,
+            receive: (data) => handleWorkerMessage({ data }),
+            zipActive: () => activeZip !== null,
+            markReady: () => { wasmReady = true; }
+        })
+    `, context);
+    return Object.assign(app, page, {
+        becomeReady() {
+            page.markReady();
+            readiness.resolve();
+        }
+    });
 }
 
 function deferred() {
