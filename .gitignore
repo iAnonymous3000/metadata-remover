@@ -1,6 +1,9 @@
 # Rust / Cargo
 /wasm/target/
 /wasm/fuzz/target/
+/wasm/fuzz/artifacts/
+/wasm/fuzz/corpus/
+/wasm/fuzz/coverage/
 
 # WASM build output (rebuilt on deploy)
 /wasm/pkg/

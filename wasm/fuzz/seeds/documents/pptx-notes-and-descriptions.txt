@@ -1,0 +1,16 @@
+=== [Content_Types].xml
+<Types/>
+=== ppt/presentation.xml
+<presentation/>
+=== ppt/slides/slide1.xml
+<p:sld xmlns:p="http://schemas.openxmlformats.org/presentationml/2006/main">
+      <p:pic><p:nvPicPr><p:cNvPr id="2" name="Picture" descr="old&amp;new.JpG" title="Garden"/></p:nvPicPr></p:pic>
+      <p:pic><p:nvPicPr><p:cNvPr id="3" descr="Bee on flower"/></p:nvPicPr></p:pic>
+      <p:sp><p:txBody>Slide words</p:txBody></p:sp></p:sld>
+=== ppt/notesSlides/notesSlide1.xml
+<p:notes xmlns:p="http://schemas.openxmlformats.org/presentationml/2006/main"
+       xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main">
+       <p:sp><p:nvSpPr><p:nvPr><p:ph type="body"/></p:nvPr></p:nvSpPr>
+       <p:txBody><a:p><a:r><a:t>Personal</a:t></a:r></a:p><a:p><a:r><a:t>reminder</a:t></a:r></a:p></p:txBody></p:sp>
+       <p:sp><p:nvSpPr><p:nvPr><p:ph type="sldNum"/></p:nvPr></p:nvSpPr>
+       <p:txBody><a:p><a:fld type="slidenum"><a:t>7</a:t></a:fld></a:p></p:txBody></p:sp></p:notes>

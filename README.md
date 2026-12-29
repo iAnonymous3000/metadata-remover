@@ -179,6 +179,14 @@ npm run dist
 
 Rust tests include a real-encoder fixture corpus (`wasm/tests/fixtures/real-device`). Set `METADATA_REMOVER_FIXTURE_DIR` to a local folder of your own files to run them through the same clean-and-verify pipeline without committing them.
 
+Two fuzz targets run in their own workflow, apart from the site build. `parsers` mutates whole files, starting from the real-encoder fixtures. `documents` edits text versions of Office, ODF, EPUB and PDF files and rebuilds the container each time, so changes reach approvals and optional removals. To run both locally for 60 seconds, install `cargo-fuzz` 0.13.2 and the nightly toolchain named in `scripts/fuzz.sh`, then:
+
+```bash
+bash scripts/fuzz.sh 60
+```
+
+A failing input is saved in `wasm/fuzz/artifacts`.
+
 The GitHub Pages deployment cannot apply Cloudflare Pages or Netlify `_headers` rules. The hosted demo uses HTTPS from GitHub Pages, an in-document CSP for same-origin app resources, and a no-referrer meta policy. Header-only protections such as HSTS, `frame-ancestors`, COOP/COEP/CORP, `X-Content-Type-Options`, and Permissions-Policy require a host or proxy that can set HTTP response headers.
 
 ## Limitations

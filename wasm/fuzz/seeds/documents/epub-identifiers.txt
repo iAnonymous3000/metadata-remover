@@ -1,0 +1,32 @@
+=== mimetype
+application/epub+zip
+=== META-INF/container.xml
+<?xml version="1.0" encoding="UTF-8"?>
+<container xmlns="urn:oasis:names:tc:opendocument:xmlns:container" version="1.0">
+  <rootfiles>
+    <rootfile full-path="OPS/content.opf" media-type="application/oebps-package+xml"/>
+  </rootfiles>
+</container>
+=== OPS/content.opf
+<?xml version="1.0" encoding="UTF-8"?>
+<package xmlns="http://www.idpf.org/2007/opf" unique-identifier="bookid" version="3.0">
+  <metadata xmlns:dc="http://purl.org/dc/elements/1.1/">
+    <dc:identifier id="bookid">urn:uuid:secret-device-id</dc:identifier>
+    <dc:title>Keep Title</dc:title>
+    <dc:language>en</dc:language>
+    <dc:creator id="creator">Secret Author</dc:creator>
+    <meta refines="#creator" property="file-as">Author, Secret</meta>
+    <dc:publisher>Secret Publisher</dc:publisher>
+    <dc:subject>Private Subject</dc:subject>
+    <meta property="dcterms:modified">2026-05-31T12:34:56Z</meta>
+    <meta name="calibre:timestamp" content="2026-05-31T12:34:56Z"/>
+    <meta name="cover" content="cover-image"/>
+    <link rel="record" href="https://example.invalid/profile"/>
+  </metadata>
+  <manifest><item id="cover-image" href="cover.jpg" media-type="image/jpeg"/></manifest>
+  <spine/>
+</package>
+=== META-INF/calibre_bookmarks.txt
+secret reading position
+=== OPS/chapter.xhtml
+<html><body>Book text</body></html>

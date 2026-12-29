@@ -23,6 +23,10 @@ crc32fast = "1.5"
 sha2 = "0.11"
 roxmltree = "0.21"
 
+# cargo-fuzz sets this cfg. It exposes src/fuzzing.rs to the fuzz targets only.
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(fuzzing)'] }
+
 [profile.release]
 opt-level = "z"
 lto = true

@@ -1,0 +1,25 @@
+=== [Content_Types].xml
+<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Override PartName="/xl/workbook.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet.main+xml"/></Types>
+=== _rels/.rels
+<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
+        <Relationship Id="b" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="xl/workbook.xml"/>
+        <Relationship Id="p" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/extended-properties" Target="docProps/app.xml"/>
+        </Relationships>
+=== docProps/app.xml
+<Properties xmlns="http://schemas.openxmlformats.org/officeDocument/2006/extended-properties"><Application>Microsoft Excel</Application><AppVersion>16.0400</AppVersion><Company>Sample Firm</Company></Properties>
+=== docProps/core.xml
+<coreProperties><creator>Sample Author</creator></coreProperties>
+=== xl/workbook.xml
+<workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"><sheets>
+        <sheet name="Summary" sheetId="7" r:id="v"/>
+        <sheet name="Data" state="veryHidden" sheetId="3" r:id="h"/></sheets>
+        </workbook>
+=== xl/_rels/workbook.xml.rels
+<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
+        <Relationship Id="v" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="worksheets/visible.xml"/>
+        <Relationship Id="h" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="worksheets/other.xml"/>
+        </Relationships>
+=== xl/worksheets/visible.xml
+<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><sheetData><row r="4"><c r="B4" t="str"><f>Data!A1</f><v>sample</v></c></row><row r="15" ht="23" customHeight="1"><c r="D15"><f>2+3</f><v>0</v></c></row></sheetData></worksheet>
+=== xl/worksheets/other.xml
+<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><f></worksheet>

@@ -4,6 +4,8 @@ use wasm_bindgen::prelude::*;
 mod bmff;
 mod content;
 mod flac;
+#[cfg(any(test, fuzzing))]
+pub mod fuzzing;
 mod gif;
 mod icc;
 mod jpeg;
@@ -279,7 +281,10 @@ pub fn analyze_file(data: &[u8]) -> Result<JsValue, JsValue> {
     if let Err(error) = validate_detected_file(data, &file_type) {
         return Err(wasm_file_error(&file_type, &error));
     }
+    serialize_js(&analyze_detected_file(data, file_type))
+}
 
+fn analyze_detected_file(data: &[u8], file_type: String) -> AnalyzeResult {
     let metadata = extract_detected_metadata(data, &file_type);
     let required_change = required_change(&metadata);
     let opening = if file_type == "xlsx" {
@@ -293,7 +298,7 @@ pub fn analyze_file(data: &[u8]) -> Result<JsValue, JsValue> {
         .then_some(true);
     let calc_layout = opening.as_ref().and_then(|a| a.calc_layout);
     let formulas = opening.and_then(|a| a.formulas);
-    serialize_js(&AnalyzeResult {
+    AnalyzeResult {
         chart_may_change,
         calc_layout,
         calc_also_zero: formulas
@@ -313,7 +318,7 @@ pub fn analyze_file(data: &[u8]) -> Result<JsValue, JsValue> {
             }))
         .then(|| REPLACE_ODF_REVIEWERS.into()),
         metadata,
-    })
+    }
 }
 
 #[wasm_bindgen]
@@ -363,27 +368,35 @@ pub fn process_file_with_options(
     process_selected(data, approved_change, &selected)
 }
 
+fn clean_and_rescan(
+    data: &[u8],
+    file_type: &str,
+    approved_change: &str,
+    selected: &[content::Selection],
+) -> Result<(Vec<u8>, MetadataInfo), String> {
+    let cleaned = content::clean(data, file_type, approved_change, selected)?;
+    let verification = extract_detected_metadata(&cleaned, file_type);
+    if !selected.is_empty()
+        && content::options(&cleaned, &verification)
+            .iter()
+            .any(|item| selected.iter().any(|s| s.action == item.action))
+    {
+        return Err("Could not verify the selected removals. No copy was created.".into());
+    }
+    Ok((cleaned, verification))
+}
+
 fn process_selected(
     data: &[u8],
     approved_change: &str,
     selected: &[content::Selection],
 ) -> Result<JsValue, JsValue> {
     let file_type = detect_file_type(data);
-    let cleaned = content::clean(data, &file_type, approved_change, selected)
+    let (cleaned, verification) = clean_and_rescan(data, &file_type, approved_change, selected)
         .map_err(|error| wasm_file_error(&file_type, &error))?;
-    let verification = extract_detected_metadata(&cleaned, &file_type);
 
     let result = js_sys::Object::new();
     if !selected.is_empty() {
-        if content::options(&cleaned, &verification)
-            .iter()
-            .any(|item| selected.iter().any(|s| s.action == item.action))
-        {
-            return Err(wasm_file_error(
-                &file_type,
-                "Could not verify the selected removals. No copy was created.",
-            ));
-        }
         js_sys::Reflect::set(
             &result,
             &JsValue::from_str("appliedRemovals"),

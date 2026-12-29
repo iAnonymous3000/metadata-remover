@@ -1,6 +1,6 @@
 use super::*;
 use crate::content::{clean, Action::*};
-use crate::ooxml::tests::stored_zip;
+use crate::ooxml::stored_zip;
 
 fn edited(bytes: &[u8], actions: &[(Action, usize)]) -> Vec<u8> {
     let selected: Vec<_> = actions

@@ -1,0 +1,27 @@
+=== [Content_Types].xml
+<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">
+            <Override PartName="/xl/workbook.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet.main+xml"/>
+            <Override PartName="/xl/theme/custom.xml" ContentType="application/vnd.openxmlformats-officedocument.theme+xml"/>
+            <Override PartName="/xl/worksheets/public.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.worksheet+xml"/>
+            <Override PartName="/xl/worksheets/other.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.worksheet+xml"/>
+            </Types>
+=== _rels/.rels
+<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="w" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="/xl/workbook.xml"/></Relationships>
+=== xl/workbook.xml
+<s:workbook xmlns:s="http://schemas.openxmlformats.org/spreadsheetml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"><s:fileVersion appName='Writer &amp; Co.' lastEdited='7' lowestEdited='6' rupBuild='8213'></s:fileVersion>
+          <s:workbookPr codeName="ThisWorkbook" date1904="1" defaultThemeVersion="124226"/>
+          <s:sheets><s:sheet name="Summary" r:id="a" sheetId="1"/><s:sheet name="Data" r:id="b" state="veryHidden" sheetId="2"/></s:sheets>
+          <s:calcPr calcId="191029" calcMode="manual" fullCalcOnLoad="0"/></s:workbook>
+=== xl/_rels/workbook.xml.rels
+<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
+          <Relationship Id="a" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="worksheets/public.xml"/>
+          <Relationship Id="b" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="worksheets/other.xml"/>
+          <Relationship Id="c" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/theme" Target="theme/custom.xml"/></Relationships>
+=== xl/theme/custom.xml
+<theme xmlns="http://schemas.openxmlformats.org/drawingml/2006/main" name="Independent theme"><themeElements>
+          <clrScheme name = 'LibreOffice'><dk1><srgbClr val="008899"><tint val="68000"/></srgbClr></dk1><lt1><srgbClr val="008899"><tint val="68000"/></srgbClr></lt1><dk2><srgbClr val="008899"><tint val="68000"/></srgbClr></dk2><lt2><srgbClr val="008899"><tint val="68000"/></srgbClr></lt2><accent1><srgbClr val="008899"><tint val="68000"/></srgbClr></accent1><accent2><srgbClr val="008899"><tint val="68000"/></srgbClr></accent2><accent3><srgbClr val="008899"><tint val="68000"/></srgbClr></accent3><accent4><srgbClr val="008899"><tint val="68000"/></srgbClr></accent4><accent5><srgbClr val="008899"><tint val="68000"/></srgbClr></accent5><accent6><srgbClr val="008899"><tint val="68000"/></srgbClr></accent6><hlink><srgbClr val="008899"><tint val="68000"/></srgbClr></hlink><folHlink><srgbClr val="008899"><tint val="68000"/></srgbClr></folHlink></clrScheme><fontScheme name="Fonts"/><fmtScheme name="Styles"/>
+          </themeElements><extraClrSchemeLst/></theme>
+=== xl/worksheets/public.xml
+<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><sheetData><row r="1"><c r="A1" t="inlineStr"><is><t>Café &amp; 芸術 &#x1f3a8;</t></is></c></row></sheetData></worksheet>
+=== xl/worksheets/other.xml
+<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><sheetData/></worksheet>

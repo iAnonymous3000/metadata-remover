@@ -1,0 +1,18 @@
+=== mimetype
+application/vnd.oasis.opendocument.presentation
+=== content.xml
+<o:document-content xmlns:o="urn:oasis:names:tc:opendocument:xmlns:office:1.0" xmlns:t="urn:oasis:names:tc:opendocument:xmlns:text:1.0"
+       xmlns:d="urn:oasis:names:tc:opendocument:xmlns:drawing:1.0"
+       xmlns:p="urn:oasis:names:tc:opendocument:xmlns:presentation:1.0"
+       xmlns:g="urn:oasis:names:tc:opendocument:xmlns:svg-compatible:1.0"
+       xmlns:b="urn:oasis:names:tc:opendocument:xmlns:table:1.0"
+       xmlns:s="urn:oasis:names:tc:opendocument:xmlns:style:1.0"><o:body><o:presentation><d:page><p:notes><d:frame p:class="notes"><d:text-box>
+        <t:p>Personal notes</t:p></d:text-box></d:frame></p:notes>
+        <t:tracked-changes><t:changed-region xml:id="x"><t:deletion><o:change-info>
+        <dc:creator xmlns:dc="http://purl.org/dc/elements/1.1/">Alice</dc:creator></o:change-info>
+        <t:p>Previous text</t:p></t:deletion></t:changed-region></t:tracked-changes></d:page></o:presentation></o:body></o:document-content>
+=== Thumbnails/thumbnail.png
+stale preview
+=== META-INF/manifest.xml
+<m:manifest xmlns:m="urn:oasis:names:tc:opendocument:xmlns:manifest:1.0">
+        <m:file-entry m:full-path="Thumbnails/thumbnail.png"/><m:file-entry m:full-path="content.xml"/></m:manifest>

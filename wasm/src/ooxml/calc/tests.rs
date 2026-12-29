@@ -1,6 +1,6 @@
 use super::*;
 use crate::ooxml::CalcLayout::{Incomplete, RowHeights};
-use crate::ooxml::{content_options, parse_archive, remove_metadata, tests::stored_zip};
+use crate::ooxml::{content_options, parse_archive, remove_metadata, stored_zip};
 
 mod matching;
 

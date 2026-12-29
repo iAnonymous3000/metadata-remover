@@ -2467,48 +2467,49 @@ fn to_u32(value: usize, error: &str) -> Result<u32, String> {
     u32::try_from(value).map_err(|_| error.to_string())
 }
 
+#[cfg(any(test, fuzzing))]
+pub(super) fn stored_zip(entries: &[(&str, &[u8])]) -> Vec<u8> {
+    let mut out = Vec::new();
+    let mut central = Vec::new();
+
+    for (name, data) in entries {
+        let local_offset = out.len() as u32;
+        let crc32 = crc32fast::hash(data);
+        let size = data.len() as u32;
+        write_local_header(&mut out, name, 0x0800, 0, crc32, size, size).unwrap();
+        out.extend_from_slice(data);
+        central.push(CentralRecord {
+            name: (*name).to_string(),
+            flags: 0x0800,
+            compression: 0,
+            crc32,
+            compressed_size: size,
+            uncompressed_size: size,
+            local_offset,
+            external_attrs: 0,
+        });
+    }
+
+    let central_offset = out.len() as u32;
+    for record in &central {
+        write_central_header(&mut out, record).unwrap();
+    }
+    let central_size = out.len() as u32 - central_offset;
+    let count = central.len() as u16;
+    write_u32_le(&mut out, END_OF_CENTRAL_DIRECTORY);
+    write_u16_le(&mut out, 0);
+    write_u16_le(&mut out, 0);
+    write_u16_le(&mut out, count);
+    write_u16_le(&mut out, count);
+    write_u32_le(&mut out, central_size);
+    write_u32_le(&mut out, central_offset);
+    write_u16_le(&mut out, 0);
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    pub(super) fn stored_zip(entries: &[(&str, &[u8])]) -> Vec<u8> {
-        let mut out = Vec::new();
-        let mut central = Vec::new();
-
-        for (name, data) in entries {
-            let local_offset = out.len() as u32;
-            let crc32 = crc32fast::hash(data);
-            let size = data.len() as u32;
-            write_local_header(&mut out, name, 0x0800, 0, crc32, size, size).unwrap();
-            out.extend_from_slice(data);
-            central.push(CentralRecord {
-                name: (*name).to_string(),
-                flags: 0x0800,
-                compression: 0,
-                crc32,
-                compressed_size: size,
-                uncompressed_size: size,
-                local_offset,
-                external_attrs: 0,
-            });
-        }
-
-        let central_offset = out.len() as u32;
-        for record in &central {
-            write_central_header(&mut out, record).unwrap();
-        }
-        let central_size = out.len() as u32 - central_offset;
-        let count = central.len() as u16;
-        write_u32_le(&mut out, END_OF_CENTRAL_DIRECTORY);
-        write_u16_le(&mut out, 0);
-        write_u16_le(&mut out, 0);
-        write_u16_le(&mut out, count);
-        write_u16_le(&mut out, count);
-        write_u32_le(&mut out, central_size);
-        write_u32_le(&mut out, central_offset);
-        write_u16_le(&mut out, 0);
-        out
-    }
 
     fn stored_zip_with_declared_uncompressed_size(
         entries: &[(&str, &[u8], Option<u32>)],

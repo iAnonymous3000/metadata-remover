@@ -1,0 +1,57 @@
+name: Fuzz parsers
+
+# Separate from deploy.yml, so a slow or failing run never holds up the site.
+on:
+  pull_request:
+    branches: [main]
+    paths:
+      - 'wasm/**'
+      - '.github/workflows/fuzz.yml'
+  schedule:
+    - cron: '17 5 * * 1'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: fuzz-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  fuzz:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    env:
+      CARGO_FUZZ_VERSION: 0.13.2
+      FUZZ_TOOLCHAIN: nightly-2026-12-29
+      SECONDS_PER_TARGET: 120
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Setup Rust
+        run: rustup toolchain install "$FUZZ_TOOLCHAIN" --profile minimal
+
+      - name: Cache Cargo
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/bin/cargo-fuzz
+            ~/.cargo/registry
+            ~/.cargo/git
+            wasm/fuzz/target
+          key: ${{ runner.os }}-fuzz-${{ env.FUZZ_TOOLCHAIN }}-${{ env.CARGO_FUZZ_VERSION }}-${{ hashFiles('wasm/fuzz/Cargo.lock') }}
+
+      - name: Install cargo-fuzz
+        run: command -v cargo-fuzz || cargo install cargo-fuzz --version "$CARGO_FUZZ_VERSION" --locked
+
+      - name: Fuzz
+        run: bash scripts/fuzz.sh "$SECONDS_PER_TARGET"
+
+      - name: Keep crashing inputs
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: fuzz-artifacts
+          path: wasm/fuzz/artifacts
+          if-no-files-found: ignore

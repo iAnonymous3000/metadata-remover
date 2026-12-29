@@ -1,4 +1,4 @@
-use crate::ooxml::{content_options, extract_metadata, parse_archive, tests::stored_zip};
+use crate::ooxml::{content_options, extract_metadata, parse_archive, stored_zip};
 
 const XML: &str = "http://schemas.openxmlformats.org/spreadsheetml/2006/main";
 const REL: &str = "http://schemas.openxmlformats.org/officeDocument/2006/relationships";
