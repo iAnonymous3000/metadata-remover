@@ -9,12 +9,15 @@ on:
 
 permissions:
   contents: read
-  pages: write
-  id-token: write
 
+# Pull requests, pushes to main and manual runs each get their own group, so none
+# can cancel or replace another. The event name matters: a manual run on main does
+# not deploy, so it must not replace a push run that is waiting to.
+# Only a newer push to the same pull request cancels a run in progress. Main runs
+# finish, and the newest waiting one goes next, so deployments stay in order.
 concurrency:
-  group: pages
-  cancel-in-progress: true
+  group: ${{ github.workflow }}-${{ github.event_name }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
   build:
@@ -124,6 +127,9 @@ jobs:
     if: github.event_name == 'push' && github.ref == 'refs/heads/main'
     needs: build
     runs-on: ubuntu-latest
+    permissions:
+      pages: write
+      id-token: write
     environment:
       name: github-pages
       url: ${{ steps.deployment.outputs.page_url }}
