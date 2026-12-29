@@ -561,8 +561,14 @@ fn iloc_extents(source: &[u8], meta: &BoxInfo) -> Result<Vec<IlocExtent>, String
         offset += 2; // data_reference_index
         let base_offset = read_be(source, offset, base_offset_size)?;
         offset += base_offset_size;
-        let extent_count = read_be(source, offset, 2)? as usize;
+        let mut extent_count = read_be(source, offset, 2)? as usize;
         offset += 2;
+        // With no index, offset or length bytes, every extent is identical and
+        // takes no space in the file. Keeping one gives the same result. Keeping
+        // all of them lets a few kilobytes exhaust memory.
+        if index_size + offset_size + length_size == 0 {
+            extent_count = extent_count.min(1);
+        }
 
         for _ in 0..extent_count {
             if index_size > 0 {
@@ -1346,6 +1352,28 @@ mod tests {
             .windows(b"GPS_SECRET".len())
             .any(|w| w == b"GPS_SECRET"));
         assert!(extract_metadata(&cleaned, "heic").metadata_found.is_empty());
+    }
+
+    #[test]
+    fn repeated_empty_item_locations_do_not_multiply_in_memory() {
+        // Found by fuzzing. Each item below claims 65,535 extents of zero bytes.
+        let mut iloc = vec![0, 0, 0, 0, 0x00, 0x00];
+        iloc.extend_from_slice(&10u16.to_be_bytes());
+        for id in 1..=10u16 {
+            iloc.extend_from_slice(&id.to_be_bytes());
+            iloc.extend_from_slice(&0u16.to_be_bytes());
+            iloc.extend_from_slice(&u16::MAX.to_be_bytes());
+        }
+        let mut payload = vec![0, 0, 0, 0];
+        payload.extend_from_slice(&box_bytes(b"iloc", &iloc));
+        let data = box_bytes(b"meta", &payload);
+        let meta = BoxInfo {
+            start: 0,
+            size: data.len(),
+            header_size: 8,
+            kind: *b"meta",
+        };
+        assert_eq!(iloc_extents(&data, &meta).unwrap().len(), 10);
     }
 
     #[test]

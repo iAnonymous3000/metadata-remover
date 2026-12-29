@@ -1,0 +1,6 @@
+=== [Content_Types].xml
+<Types/>
+=== ppt/presentation.xml
+<p:presentation/>
+=== ppt/slides/slide1.xml
+<p:sld><p:cNvPr id="1" name="Picture 1" descr="Project 12.jpg"/></p:sld>
