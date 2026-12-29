@@ -1210,11 +1210,20 @@ function removeFile(id) {
 }
 
 function cancelActiveZipDownload() {
-    if (!activeZip || activeZip.canceled) return;
-    activeZip.canceled = true;
-    if (activeZip.id !== null) {
-        postWorkerControl({ type: 'cancel-zip', requestId: activeZip.id });
+    if (!activeZip) return;
+    const request = activeZip;
+    request.canceled = true;
+    // Release the page now. The worker may be busy, and its late reply is
+    // ignored once the request is no longer pending.
+    activeZip = null;
+    if (request.id !== null) {
+        const pending = pendingRequests.get(request.id);
+        pendingRequests.delete(request.id);
+        postWorkerControl({ type: 'cancel-zip', requestId: request.id });
+        pending?.reject(new Error('ZIP download was canceled.'));
     }
+    showDropFeedback('The selection changed. Download the ZIP again.');
+    updateActions();
 }
 
 function showMetadata(id) {
@@ -2049,6 +2058,9 @@ async function downloadAllFiles() {
     updateActions();
 
     try {
+        // The selection can change while the worker restarts.
+        if (!wasmReady) await workerReadyPromise;
+        if (request.canceled) return;
         const result = await sendWorkerMessage('zip', { entries }, {
             onProgress: showZipProgress,
             onRequestId(id) {
@@ -2069,12 +2081,16 @@ async function downloadAllFiles() {
         triggerDownload(url, 'metadata-cleaned.zip');
         clearDropFeedback();
     } catch (e) {
-        if (generation === fileCollectionGeneration) {
+        if (!request.canceled && generation === fileCollectionGeneration) {
             showDropFeedback(e.message || 'Unable to create ZIP file.');
         }
     } finally {
-        activeZip = null;
-        updateActions();
+        // A canceled request has already released the page, and a newer ZIP
+        // may be running by now.
+        if (activeZip === request) {
+            activeZip = null;
+            updateActions();
+        }
     }
 }
 
